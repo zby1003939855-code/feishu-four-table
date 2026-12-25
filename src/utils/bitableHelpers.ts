@@ -769,10 +769,16 @@ export function detectFourTableConfig(
     }
     const editableIds = table.fields.filter(isWritableField).slice(0, 8).map((f) => f.id);
     const checkboxField = table.fields.find((f) => f.type === FT.Checkbox);
+    const selfParentField =
+      table.fields.find(
+        (f) => isLinkField(f) && getLinkTargetTableId(f) === table.id && /父|上级|母/.test(f.name)
+      ) ||
+      table.fields.find((f) => isLinkField(f) && getLinkTargetTableId(f) === table.id);
     return {
       tableId: table.id,
       tableAlias,
       parentLinkFieldId: findLinkBetween(table, parentTable),
+      selfParentFieldId: selfParentField?.id || '',
       parentMatchFieldId: parentTable?.fields.find((f) => f.isPrimary)?.id || parentTable?.fields[0]?.id || '',
       titleFieldId: pickField(table, titleNames, [FT.Text, FT.Lookup, FT.AutoNumber]),
       groupOrFilterFieldId: pickField(table, groupNames, [FT.SingleSelect]),
@@ -892,4 +898,168 @@ export function pickSemiTagColor(val: string) {
     hash = (hash * 31 + val.charCodeAt(i)) % SEMI_TAG_COLORS.length;
   }
   return SEMI_TAG_COLORS[Math.abs(hash) % SEMI_TAG_COLORS.length];
+}
+
+
+export interface SelfHierarchyNode {
+  root: SimpleRecord;
+  children: SimpleRecord[];
+  /** 包含自身及所有子孙记录的扁平列表（用于聚合下级表数据） */
+  allRecords: SimpleRecord[];
+  /** 是否为同值聚合分组（非自关联字段） */
+  isValueGroup: boolean;
+}
+
+export interface SelfHierarchyResult {
+  nodes: SelfHierarchyNode[];
+  childIdSet: Set<string>;
+  parentIdByChild: Map<string, string>;
+  /** 给定记录 ID，返回其全部子孙 ID（不含自身） */
+  descendantsMap: Map<string, Set<string>>;
+}
+
+/**
+ * 构建单表内部的父子记录层级结构：
+ * 1) 若 selfParentFieldId 是指向本表的关联字段（如飞书原生「父记录」），按 recordId 构建父子关系；
+ * 2) 否则按该字段同值聚合（如「组织编码」相同则归为同一父节点下展开）。
+ */
+export function buildSelfHierarchy(
+  records: SimpleRecord[],
+  table: SimpleTableMeta | undefined,
+  selfParentFieldId?: string
+): SelfHierarchyResult {
+  const childIdSet = new Set<string>();
+  const parentIdByChild = new Map<string, string>();
+  const descendantsMap = new Map<string, Set<string>>();
+
+  if (!selfParentFieldId || !table || records.length === 0) {
+    return {
+      nodes: records.map((r) => ({
+        root: r,
+        children: [],
+        allRecords: [r],
+        isValueGroup: false,
+      })),
+      childIdSet,
+      parentIdByChild,
+      descendantsMap,
+    };
+  }
+
+  const field = table.fields.find((f) => f.id === selfParentFieldId);
+  if (!field) {
+    return {
+      nodes: records.map((r) => ({
+        root: r,
+        children: [],
+        allRecords: [r],
+        isValueGroup: false,
+      })),
+      childIdSet,
+      parentIdByChild,
+      descendantsMap,
+    };
+  }
+
+  const recById = new Map<string, SimpleRecord>();
+  for (const r of records) recById.set(r.recordId, r);
+
+  // 模式 A：自关联字段（如飞书原生「父记录」）
+  if (isLinkField(field)) {
+    const childrenByParent = new Map<string, SimpleRecord[]>();
+    for (const r of records) {
+      const linkedIds = extractLinkedRecordIds(r.fields?.[selfParentFieldId]);
+      const validParentId = linkedIds.find((pid) => pid !== r.recordId && recById.has(pid));
+      if (validParentId) {
+        parentIdByChild.set(r.recordId, validParentId);
+        childIdSet.add(r.recordId);
+        if (!childrenByParent.has(validParentId)) childrenByParent.set(validParentId, []);
+        childrenByParent.get(validParentId)!.push(r);
+      }
+    }
+
+    // 递归收集子孙（带防环保护）
+    const collectDescendants = (rootId: string): SimpleRecord[] => {
+      const out: SimpleRecord[] = [];
+      const visited = new Set<string>([rootId]);
+      const queue = [...(childrenByParent.get(rootId) || [])];
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        if (visited.has(cur.recordId)) continue;
+        visited.add(cur.recordId);
+        out.push(cur);
+        const sub = childrenByParent.get(cur.recordId);
+        if (sub) queue.push(...sub);
+      }
+      descendantsMap.set(rootId, new Set(out.map((x) => x.recordId)));
+      return out;
+    };
+
+    // 先为所有记录计算 descendantsMap（用于拖拽防环检查）
+    for (const r of records) {
+      if (!descendantsMap.has(r.recordId)) {
+        collectDescendants(r.recordId);
+      }
+    }
+
+    const roots = records.filter((r) => !childIdSet.has(r.recordId));
+    // 如果存在纯环导致没有 root，兜底全部作为 root
+    const effectiveRoots = roots.length > 0 ? roots : records;
+    const nodes: SelfHierarchyNode[] = effectiveRoots.map((root) => {
+      const desc = collectDescendants(root.recordId);
+      return {
+        root,
+        children: desc,
+        allRecords: [root, ...desc],
+        isValueGroup: false,
+      };
+    });
+
+    return { nodes, childIdSet, parentIdByChild, descendantsMap };
+  }
+
+  // 模式 B：非关联字段同值聚合（如组织编码 / 经销商编码）
+  const groupOrder: string[] = [];
+  const groups = new Map<string, SimpleRecord[]>();
+  const singletons: SimpleRecord[] = [];
+
+  for (const r of records) {
+    const key = formatCellValue(r.fields?.[selfParentFieldId], field).trim();
+    if (!key) {
+      singletons.push(r);
+      continue;
+    }
+    if (!groups.has(key)) {
+      groups.set(key, []);
+      groupOrder.push(key);
+    }
+    groups.get(key)!.push(r);
+  }
+
+  const nodes: SelfHierarchyNode[] = [];
+  for (const key of groupOrder) {
+    const items = groups.get(key)!;
+    const [head, ...rest] = items;
+    for (const c of rest) {
+      childIdSet.add(c.recordId);
+      parentIdByChild.set(c.recordId, head.recordId);
+    }
+    descendantsMap.set(head.recordId, new Set(rest.map((x) => x.recordId)));
+    nodes.push({
+      root: head,
+      children: rest,
+      allRecords: items,
+      isValueGroup: rest.length > 0,
+    });
+  }
+  for (const s of singletons) {
+    nodes.push({
+      root: s,
+      children: [],
+      allRecords: [s],
+      isValueGroup: false,
+    });
+  }
+
+  return { nodes, childIdSet, parentIdByChild, descendantsMap };
 }

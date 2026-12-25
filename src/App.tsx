@@ -1,38 +1,52 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { bitable, dashboard, DashboardState, ThemeModeType } from '@lark-base-open/js-sdk';
+import {
+  bitable,
+  workspace,
+  dashboard,
+  DashboardState,
+  ThemeModeType,
+} from '@lark-base-open/js-sdk';
 import {
   Button,
   Checkbox,
   Empty,
   Input,
   Popconfirm,
+  Popover,
   Select,
   Spin,
   Tag,
   Toast,
   Tooltip,
-  Typography,
 } from '@douyinfe/semi-ui';
 import {
+  IconChevronDown,
   IconChevronLeft,
   IconChevronRight,
   IconDelete,
+  IconDownload,
   IconEdit,
+  IconList,
   IconPlus,
+  IconRefresh,
   IconSearch,
 } from '@douyinfe/semi-icons';
 import {
   BaseOption,
+  FieldDisplayConfig,
   FourTablePluginConfig,
   LevelIndex,
   LevelPermission,
   SimpleFieldMeta,
   SimpleRecord,
   SimpleTableMeta,
+  TopFilterFieldConfig,
   UserOption,
 } from './types/plugin';
 import {
   buildFeishuFieldsPayload,
+  buildSelfHierarchy,
+  SelfHierarchyNode,
   checkTablePermissions,
   collectUsersFromRecords,
   detectFourTableConfig,
@@ -51,9 +65,10 @@ import {
 import { DEMO_RECORDS, DEMO_TABLES } from './utils/demoData';
 import { ConfigSidebar } from './components/ConfigSidebar';
 import { AddRecordModal } from './components/AddRecordModal';
+import { DetailModal } from './components/DetailModal';
 
-const STORAGE_KEY = 'feishu_four_table_plugin_cfg_v2';
-const PAGE_SIZE = 100;
+const STORAGE_KEY = 'feishu_four_table_plugin_cfg_v3';
+const PAGE_SIZE = 60;
 
 const DEFAULT_PERMS: [LevelPermission, LevelPermission, LevelPermission, LevelPermission] = [
   { readable: true, canAdd: true, canEdit: true },
@@ -63,13 +78,13 @@ const DEFAULT_PERMS: [LevelPermission, LevelPermission, LevelPermission, LevelPe
 ];
 
 function getDefaultColWidth(field?: SimpleFieldMeta, isTitle?: boolean): number {
-  if (isTitle) return 156;
-  if (!field) return 118;
-  if (field.type === FT.Checkbox) return 80;
-  if (field.type === FT.Number) return 94;
-  if (field.type === FT.SingleSelect) return 102;
-  if (field.type === FT.DateTime || field.type === FT.CreatedTime) return 106;
-  return 126;
+  if (isTitle) return 150;
+  if (!field) return 108;
+  if (field.type === FT.Checkbox) return 68;
+  if (field.type === FT.Number) return 86;
+  if (field.type === FT.SingleSelect) return 96;
+  if (field.type === FT.DateTime || field.type === FT.CreatedTime) return 94;
+  return 118;
 }
 
 export function App() {
@@ -88,39 +103,51 @@ export function App() {
   const [permissions, setPermissions] =
     useState<[LevelPermission, LevelPermission, LevelPermission, LevelPermission]>(DEFAULT_PERMS);
 
-  // Active selections across the 4 levels (left -> right)
+  // 1 -> 2 -> 3 选中态（支持父子聚合模式与单条模式）
   const [selectedL1Id, setSelectedL1Id] = useState<string | null>(null);
+  const [selectedL1Scope, setSelectedL1Scope] = useState<'aggregate' | 'single'>('aggregate');
   const [selectedL2Id, setSelectedL2Id] = useState<string | null>(null);
+  const [selectedL2Scope, setSelectedL2Scope] = useState<'aggregate' | 'single'>('aggregate');
   const [selectedL3Id, setSelectedL3Id] = useState<string | null>(null);
 
-  // Search & filter states
+  // 搜索、顶部多维筛选、二级切片、折叠状态
+  const [globalSearch, setGlobalSearch] = useState('');
+  const [topFilterValues, setTopFilterValues] = useState<Record<string, string>>({});
   const [l1Search, setL1Search] = useState('');
-  const [l2Search, setL2Search] = useState('');
-  const [l2FilterVal, setL2FilterVal] = useState<string>('');
+  const [activeSlicerFieldIdx, setActiveSlicerFieldIdx] = useState(0);
+  const [l2SlicerVal, setL2SlicerVal] = useState<string>('');
   const [l2Page, setL2Page] = useState(1);
   const [l1Collapsed, setL1Collapsed] = useState(false);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [expandedL1Parents, setExpandedL1Parents] = useState<Record<string, boolean>>({});
+  const [expandedL2Parents, setExpandedL2Parents] = useState<Record<string, boolean>>({});
+  const [collapsedL3Cards, setCollapsedL3Cards] = useState<Record<string, boolean>>({});
 
-  // Resizable layout states
-  const [l1Width, setL1Width] = useState<number>(230);
-  const [rightPanelWidth, setRightPanelWidth] = useState<number>(390);
-  const [l3HeightPercent, setL3HeightPercent] = useState<number>(52);
+  // 表2拖拽成子记录状态
+  const [draggingL2Id, setDraggingL2Id] = useState<string | null>(null);
+  const [dropTargetL2Id, setDropTargetL2Id] = useState<string | null>(null);
+
+  // 可拖拽宽度
+  const [l1Width, setL1Width] = useState<number>(232);
+  const [rightPanelWidth, setRightPanelWidth] = useState<number>(380);
   const [l2ColumnWidths, setL2ColumnWidths] = useState<Record<string, number>>({});
   const [isResizing, setIsResizing] = useState(false);
 
-  // Add / Edit modal states
+  // 弹窗状态
+  const [detailModalOpen, setDetailModalOpen] = useState(false);
   const [modalState, setModalState] = useState<{
     mode: 'add' | 'edit';
     level: LevelIndex;
     record?: SimpleRecord | null;
+    overrideParentL3Id?: string;
   } | null>(null);
   const [submittingRecord, setSubmittingRecord] = useState(false);
 
   const activeBaseRef = useRef<any>(null);
   const activeDashRef = useRef<any>(null);
   const workbenchRef = useRef<HTMLDivElement | null>(null);
-  const rightStackRef = useRef<HTMLDivElement | null>(null);
 
-  // Sync Feishu host light/dark theme automatically
+  // 同步飞书浅色/深色主题
   useEffect(() => {
     const applyTheme = (mode?: ThemeModeType) => {
       if (mode === ThemeModeType.DARK) {
@@ -156,7 +183,7 @@ export function App() {
     }
   };
 
-  /** Load records and permissions for all 4 configured tables */
+  /** 加载四张表的数据与权限 */
   const loadRecordsAndPermissions = useCallback(
     async (baseInst: any, cfg: FourTablePluginConfig, tblList: SimpleTableMeta[]) => {
       const levelPerms = (await Promise.all(
@@ -190,19 +217,19 @@ export function App() {
     []
   );
 
-  /** Full workspace initializer (safe in both Config/Create mode and View mode) */
+  /** 初始化工作区（正确使用顶层导出的 workspace API 获取多维表格列表） */
   const initWorkspace = useCallback(async () => {
     setLoading(true);
     setLoadError('');
     try {
-      const ws: any = (bitable as any).workspace;
+      const ws: any = workspace || (bitable as any).workspace;
       const topDash: any = (bitable as any).dashboard || dashboard;
       const dashState = topDash?.state;
       const inConfigMode =
         dashState === DashboardState.Create || dashState === DashboardState.Config;
       setIsAppConfigMode(inConfigMode);
 
-      // 1. Read saved customConfig from Feishu Dashboard or localStorage
+      // 1. 读取已保存配置
       let savedCfg: FourTablePluginConfig | null = null;
       let dataCondBaseToken = '';
       try {
@@ -226,7 +253,7 @@ export function App() {
         }
       }
 
-      // 2. Resolve Base instance WITHOUT calling getBaseList() in View mode if baseToken is known
+      // 2. 获取可用多维表格列表（Create/Config 模式或未知 baseToken 时）
       let baseList: BaseOption[] = [];
       let baseInst: any = null;
       let activeBaseToken = savedCfg?.baseToken || dataCondBaseToken || '';
@@ -240,7 +267,7 @@ export function App() {
             name: b.name || b.token,
           }));
         } catch {
-          // fallback
+          // 常规多维表格内无 getBaseList，降级使用当前 base
         }
       }
 
@@ -248,9 +275,14 @@ export function App() {
         if (!activeBaseToken && baseList.length > 0) {
           activeBaseToken = baseList[0].token;
         }
-        const bitableInst = await ws.getBitable(activeBaseToken);
-        baseInst = bitableInst?.base || bitableInst;
-        activeDashRef.current = bitableInst?.dashboard || topDash;
+        try {
+          const bitableInst = await ws.getBitable(activeBaseToken);
+          baseInst = bitableInst?.base || bitableInst;
+          activeDashRef.current = bitableInst?.dashboard || topDash;
+        } catch {
+          baseInst = bitable.base;
+          activeDashRef.current = topDash;
+        }
       } else {
         baseInst = bitable.base;
         activeDashRef.current = topDash;
@@ -258,7 +290,7 @@ export function App() {
 
       activeBaseRef.current = baseInst;
 
-      // 3. Load table metadata safely (View mode skips getTableMetaList!)
+      // 3. 安全加载表元数据
       const savedTableIds = savedCfg ? savedCfg.levels.map((l) => l.tableId).filter(Boolean) : [];
       const tblList = await loadTablesSafely(baseInst, savedTableIds, inConfigMode);
 
@@ -270,7 +302,7 @@ export function App() {
         savedCfg && savedCfg.levels.some((l) => tblList.some((t) => t.id === l.tableId))
           ? {
               ...savedCfg,
-              configVersion: 2,
+              configVersion: 3,
               baseToken: activeBaseToken,
               levels: savedCfg.levels.map((lvl) => {
                 const tbl = tblList.find((t) => t.id === lvl.tableId);
@@ -288,9 +320,8 @@ export function App() {
       setBases(baseList);
       setTables(tblList);
       setConfig(finalCfg);
-      setL1Width(finalCfg.l1Width || 230);
-      setRightPanelWidth(finalCfg.rightPanelWidth || 390);
-      setL3HeightPercent(finalCfg.l3HeightPercent || 52);
+      setL1Width(finalCfg.l1Width || 232);
+      setRightPanelWidth(finalCfg.rightPanelWidth || 380);
       setL2ColumnWidths(finalCfg.l2ColumnWidths || {});
 
       await loadRecordsAndPermissions(baseInst, finalCfg, tblList);
@@ -306,12 +337,15 @@ export function App() {
         setLoadError(err?.message || '读取多维表格失败，请检查数据源权限');
       } else {
         setIsDemoMode(true);
+        setBases([
+          { token: 'demo_base', name: '社群项目工作台（演示数据）' },
+          { token: 'demo_base_2', name: '本地云店项目汇总表（演示）' },
+        ]);
         setTables(DEMO_TABLES);
         const demoCfg = detectFourTableConfig('demo_base', DEMO_TABLES);
         setConfig(demoCfg);
-        setL1Width(demoCfg.l1Width || 230);
-        setRightPanelWidth(demoCfg.rightPanelWidth || 390);
-        setL3HeightPercent(demoCfg.l3HeightPercent || 52);
+        setL1Width(demoCfg.l1Width || 232);
+        setRightPanelWidth(demoCfg.rightPanelWidth || 380);
         setRecordsByTable(DEMO_RECORDS);
         setPermissions(DEFAULT_PERMS);
         setUsers([
@@ -359,10 +393,19 @@ export function App() {
     });
   }, []);
 
-  /** Switch Bitable source in App Mode */
+  /** 切换多维表格数据源（先选多维表，再自动加载该多维表内各子表） */
   const handleChangeBase = async (nextToken: string) => {
-    const ws: any = (bitable as any).workspace;
-    if (!ws?.getBitable || !nextToken) return;
+    if (!nextToken) return;
+    if (isDemoMode) {
+      patchConfig({ baseToken: nextToken });
+      Toast.info('演示模式下已切换数据源标识');
+      return;
+    }
+    const ws: any = workspace || (bitable as any).workspace;
+    if (!ws?.getBitable) {
+      Toast.warning('当前环境不支持切换多维表格');
+      return;
+    }
     setLoading(true);
     try {
       const bitableInst = await ws.getBitable(nextToken);
@@ -373,18 +416,25 @@ export function App() {
       const autoCfg = detectFourTableConfig(nextToken, tblList);
       setTables(tblList);
       setConfig(autoCfg);
+      persistLocal(autoCfg);
       setSelectedL1Id(null);
       setSelectedL2Id(null);
       setSelectedL3Id(null);
+      setTopFilterValues({});
+      setL2SlicerVal('');
+      setActiveSlicerFieldIdx(0);
+      setGlobalSearch('');
+      setL1Search('');
+      setL2Page(1);
       await loadRecordsAndPermissions(baseInst, autoCfg, tblList);
+      Toast.success(`已切换多维表格，读取到 ${tblList.length} 张数据表`);
     } catch {
-      Toast.error('切换多维表格失败，请检查权限');
+      Toast.error('切换多维表格失败，请检查该表访问权限');
     } finally {
       setLoading(false);
     }
   };
 
-  /** Reload records when user changes bound table IDs in config */
   const handleConfigChange = async (nextCfg: FourTablePluginConfig) => {
     const prevIds = config?.levels.map((l) => l.tableId).join(',') || '';
     const nextIds = nextCfg.levels.map((l) => l.tableId).join(',');
@@ -395,7 +445,6 @@ export function App() {
     }
   };
 
-  /** Save config to Feishu App Mode */
   const handleSaveConfig = async () => {
     if (!config) return;
     setSavingConfig(true);
@@ -419,658 +468,1841 @@ export function App() {
     }
   };
 
-  // ===== Drag Resizers =====
-  const startL1Resize = (e: React.MouseEvent) => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startW = l1Width;
-    let latest = startW;
-    setIsResizing(true);
-    const onMove = (ev: MouseEvent) => {
-      latest = Math.max(170, Math.min(360, Math.round(startW + (ev.clientX - startX))));
-      setL1Width(latest);
-    };
-    const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-      setIsResizing(false);
-      patchConfig({ l1Width: latest });
-    };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-  };
-
-  const startRightResize = (e: React.MouseEvent) => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startW = rightPanelWidth;
-    const maxW = Math.max(420, Math.floor((workbenchRef.current?.clientWidth || window.innerWidth) * 0.58));
-    let latest = startW;
-    setIsResizing(true);
-    const onMove = (ev: MouseEvent) => {
-      latest = Math.max(290, Math.min(maxW, Math.round(startW + (startX - ev.clientX))));
-      setRightPanelWidth(latest);
-    };
-    const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-      setIsResizing(false);
-      patchConfig({ rightPanelWidth: latest });
-    };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-  };
-
-  const startL3VerticalResize = (e: React.MouseEvent) => {
-    e.preventDefault();
-    const rect = rightStackRef.current?.getBoundingClientRect();
-    if (!rect || rect.height <= 0) return;
-    let latest = l3HeightPercent;
-    setIsResizing(true);
-    const onMove = (ev: MouseEvent) => {
-      const pct = ((ev.clientY - rect.top) / rect.height) * 100;
-      latest = Math.max(24, Math.min(76, Math.round(pct)));
-      setL3HeightPercent(latest);
-    };
-    const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-      setIsResizing(false);
-      patchConfig({ l3HeightPercent: latest });
-    };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-  };
-
-  const startL2ColResize = (e: React.MouseEvent, colKey: string, initialW: number) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const startX = e.clientX;
-    let latest = initialW;
-    setIsResizing(true);
-    const onMove = (ev: MouseEvent) => {
-      latest = Math.max(60, Math.min(460, Math.round(initialW + (ev.clientX - startX))));
-      setL2ColumnWidths((prev) => ({ ...prev, [colKey]: latest }));
-    };
-    const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-      setIsResizing(false);
-      setL2ColumnWidths((prev) => {
-        const next = { ...prev, [colKey]: latest };
-        patchConfig({ l2ColumnWidths: next });
-        return next;
-      });
-    };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-  };
-
-  const resetL2ColWidth = (colKey: string) => {
-    setL2ColumnWidths((prev) => {
-      const next = { ...prev };
-      delete next[colKey];
-      patchConfig({ l2ColumnWidths: next });
-      return next;
-    });
-  };
-
-  // ===== Table & field maps =====
-  const levelTables = useMemo(() => {
+  // ===== 4 级表元数据与字段映射 =====
+  const tablesByLevel = useMemo((): [
+    SimpleTableMeta | undefined,
+    SimpleTableMeta | undefined,
+    SimpleTableMeta | undefined,
+    SimpleTableMeta | undefined,
+  ] => {
     if (!config) return [undefined, undefined, undefined, undefined];
-    return config.levels.map((l) => tables.find((t) => t.id === l.tableId));
+    return config.levels.map((l) => tables.find((t) => t.id === l.tableId)) as any;
   }, [config, tables]);
 
-  const levelFieldMaps = useMemo(
-    () =>
-      levelTables.map((tbl) => {
-        const m = new Map<string, SimpleFieldMeta>();
-        tbl?.fields.forEach((f) => m.set(f.id, f));
-        return m;
-      }),
-    [levelTables]
-  );
+  const fieldsMapByLevel = useMemo((): [
+    Map<string, SimpleFieldMeta>,
+    Map<string, SimpleFieldMeta>,
+    Map<string, SimpleFieldMeta>,
+    Map<string, SimpleFieldMeta>,
+  ] => {
+    return tablesByLevel.map((tbl) => {
+      const m = new Map<string, SimpleFieldMeta>();
+      tbl?.fields.forEach((f) => m.set(f.id, f));
+      return m;
+    }) as any;
+  }, [tablesByLevel]);
 
-  const l1Records = useMemo(
-    () => (config?.levels[0].tableId ? recordsByTable[config.levels[0].tableId] || [] : []),
-    [config, recordsByTable]
-  );
-  const l2RecordsAll = useMemo(
-    () => (config?.levels[1].tableId ? recordsByTable[config.levels[1].tableId] || [] : []),
-    [config, recordsByTable]
-  );
-  const l3RecordsAll = useMemo(
-    () => (config?.levels[2].tableId ? recordsByTable[config.levels[2].tableId] || [] : []),
-    [config, recordsByTable]
-  );
-  const l4RecordsAll = useMemo(
-    () => (config?.levels[3].tableId ? recordsByTable[config.levels[3].tableId] || [] : []),
-    [config, recordsByTable]
-  );
+  const visibleFieldsByLevel = useMemo((): [
+    FieldDisplayConfig[],
+    FieldDisplayConfig[],
+    FieldDisplayConfig[],
+    FieldDisplayConfig[],
+  ] => {
+    if (!config) return [[], [], [], []];
+    return config.levels.map((lvl, idx) => {
+      const tbl = tablesByLevel[idx];
+      if (!tbl) return [];
+      return reconcileDisplayFields(lvl.displayFields, tbl.fields).filter((d) => d.visible);
+    }) as any;
+  }, [config, tablesByLevel]);
 
-  const getRecordTitle = useCallback(
-    (levelIdx: LevelIndex, rec: SimpleRecord): string => {
-      if (!config) return rec.recordId;
-      const lvl = config.levels[levelIdx];
-      const fMap = levelFieldMaps[levelIdx];
-      const tfId = lvl.titleFieldId || levelTables[levelIdx]?.fields[0]?.id || '';
-      return formatCellValue(rec.fields[tfId], fMap.get(tfId)) || '(未命名)';
-    },
-    [config, levelFieldMaps, levelTables]
-  );
+  const recordsByLevel = useMemo((): [
+    SimpleRecord[],
+    SimpleRecord[],
+    SimpleRecord[],
+    SimpleRecord[],
+  ] => {
+    if (!config) return [[], [], [], []];
+    return config.levels.map((l) => (l.tableId ? recordsByTable[l.tableId] || [] : [])) as any;
+  }, [config, recordsByTable]);
 
-  // ===== Level 1 -> Level 2 child counts (dual-mode) =====
-  const l2CountByL1Id = useMemo(() => {
-    const counts = new Map<string, number>();
-    if (!config || !config.levels[1].parentLinkFieldId) return counts;
-    for (const parentRec of l1Records) {
-      const matched = matchChildrenByParent(
-        parentRec,
-        l2RecordsAll,
-        levelTables[0],
-        levelTables[1],
-        config.levels[1]
-      );
-      counts.set(parentRec.recordId, matched.length);
-    }
-    return counts;
-  }, [config, l1Records, l2RecordsAll, levelTables]);
-
-  const l1Filtered = useMemo(() => {
-    const kw = l1Search.trim().toLowerCase();
-    if (!kw) return l1Records;
-    return l1Records.filter((r) => {
-      if (getRecordTitle(0, r).toLowerCase().includes(kw)) return true;
-      return (config?.levels[0].displayFields || []).some(
-        (df) =>
-          df.visible &&
-          formatCellValue(r.fields[df.fieldId], levelFieldMaps[0].get(df.fieldId))
-            .toLowerCase()
-            .includes(kw)
-      );
-    });
-  }, [l1Records, l1Search, getRecordTitle, config, levelFieldMaps]);
-
-  const l1Grouped = useMemo(() => {
-    const groupFid = config?.levels[0].groupOrFilterFieldId;
-    if (!groupFid) return [{ groupName: '', items: l1Filtered }];
-    const groups = new Map<string, SimpleRecord[]>();
-    for (const r of l1Filtered) {
-      const g = formatCellValue(r.fields[groupFid], levelFieldMaps[0].get(groupFid)) || '未分组';
-      if (!groups.has(g)) groups.set(g, []);
-      groups.get(g)!.push(r);
-    }
-    return Array.from(groups.entries()).map(([groupName, items]) => ({ groupName, items }));
-  }, [l1Filtered, config, levelFieldMaps]);
-
-  const selectedL1Record = useMemo(
-    () => l1Records.find((r) => r.recordId === selectedL1Id),
-    [l1Records, selectedL1Id]
-  );
-
-  // ===== Level 2 scoped by selected L1 =====
-  const l2ScopedByL1 = useMemo(() => {
-    if (!config || !selectedL1Record || !config.levels[1].parentLinkFieldId) return l2RecordsAll;
-    return matchChildrenByParent(
-      selectedL1Record,
-      l2RecordsAll,
-      levelTables[0],
-      levelTables[1],
-      config.levels[1]
-    );
-  }, [l2RecordsAll, selectedL1Record, config, levelTables]);
-
-  const l2FilterOptions = useMemo(() => {
-    const filterFid = config?.levels[1].groupOrFilterFieldId;
-    if (!filterFid) return [];
-    const counts = new Map<string, number>();
-    for (const r of l2ScopedByL1) {
-      const label =
-        formatCellValue(r.fields[filterFid], levelFieldMaps[1].get(filterFid)) || '未分类';
-      counts.set(label, (counts.get(label) || 0) + 1);
-    }
-    return Array.from(counts.entries()).map(([label, count]) => ({ label, count }));
-  }, [l2ScopedByL1, config, levelFieldMaps]);
-
-  const l2Filtered = useMemo(() => {
-    const filterFid = config?.levels[1].groupOrFilterFieldId;
-    const kw = l2Search.trim().toLowerCase();
-    return l2ScopedByL1.filter((r) => {
-      if (l2FilterVal && filterFid) {
-        const label =
-          formatCellValue(r.fields[filterFid], levelFieldMaps[1].get(filterFid)) || '未分类';
-        if (label !== l2FilterVal) return false;
+  // ===== 顶部全局筛选条字段定义 =====
+  const topFilterDefs = useMemo(() => {
+    if (!config) return [] as Array<{ key: string; level: 0 | 1; field: SimpleFieldMeta; options: string[] }>;
+    let chosen: TopFilterFieldConfig[] = config.topFilterFields || [];
+    if (chosen.length === 0) {
+      // 自动推荐常用单选/人员字段（L1 + L2 共最多 6 个）
+      const auto: TopFilterFieldConfig[] = [];
+      for (const lvl of [0, 1] as const) {
+        const tbl = tablesByLevel[lvl];
+        if (!tbl) continue;
+        for (const f of tbl.fields) {
+          if (
+            (f.type === FT.SingleSelect || f.type === FT.User) &&
+            auto.length < 6 &&
+            !auto.some((x) => x.level === lvl && x.fieldId === f.id)
+          ) {
+            auto.push({ level: lvl, fieldId: f.id });
+          }
+        }
       }
-      if (!kw) return true;
-      if (getRecordTitle(1, r).toLowerCase().includes(kw)) return true;
-      return (config?.levels[1].displayFields || []).some(
-        (df) =>
-          df.visible &&
-          formatCellValue(r.fields[df.fieldId], levelFieldMaps[1].get(df.fieldId))
-            .toLowerCase()
-            .includes(kw)
-      );
-    });
-  }, [l2ScopedByL1, l2FilterVal, l2Search, config, levelFieldMaps, getRecordTitle]);
+      chosen = auto;
+    }
 
-  const l2TotalPages = Math.max(1, Math.ceil(l2Filtered.length / PAGE_SIZE));
-  const safeL2Page = Math.min(l2Page, l2TotalPages);
-  const l2PageItems = useMemo(() => {
-    const start = (safeL2Page - 1) * PAGE_SIZE;
-    return l2Filtered.slice(start, start + PAGE_SIZE);
-  }, [l2Filtered, safeL2Page]);
+    return chosen
+      .map((item) => {
+        const field = fieldsMapByLevel[item.level].get(item.fieldId);
+        if (!field) return null;
+        const recs = recordsByLevel[item.level];
+        const set = new Set<string>();
+        for (const r of recs) {
+          const val = formatCellValue(r.fields?.[field.id], field).trim();
+          if (val) set.add(val);
+        }
+        return {
+          key: `${item.level}:${field.id}`,
+          level: item.level,
+          field,
+          options: Array.from(set).sort((a, b) => a.localeCompare(b, 'zh-CN')),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+  }, [config, tablesByLevel, fieldsMapByLevel, recordsByLevel]);
+
+  // ===== 二级看板切片器字段列表 =====
+  const l2SlicerFields = useMemo(() => {
+    if (!config) return [] as SimpleFieldMeta[];
+    const l2Cfg = config.levels[1];
+    const l2Map = fieldsMapByLevel[1];
+    const ids =
+      l2Cfg.slicerFieldIds && l2Cfg.slicerFieldIds.length > 0
+        ? l2Cfg.slicerFieldIds
+        : l2Cfg.groupOrFilterFieldId
+          ? [l2Cfg.groupOrFilterFieldId]
+          : [];
+    return ids.map((id) => l2Map.get(id)).filter((f): f is SimpleFieldMeta => Boolean(f));
+  }, [config, fieldsMapByLevel]);
+
+  const activeSlicerField = l2SlicerFields[activeSlicerFieldIdx] || l2SlicerFields[0] || undefined;
 
   useEffect(() => {
-    if (l2Filtered.length === 0) {
+    if (activeSlicerFieldIdx >= l2SlicerFields.length && l2SlicerFields.length > 0) {
+      setActiveSlicerFieldIdx(0);
+    }
+  }, [activeSlicerFieldIdx, l2SlicerFields.length]);
+
+  // ===== 预计算 1→2、2→3、3→4 子记录索引 =====
+  const l2ByL1Id = useMemo(() => {
+    const map = new Map<string, SimpleRecord[]>();
+    if (!config) return map;
+    const [l1Recs, l2Recs] = recordsByLevel;
+    const l2Cfg = config.levels[1];
+    for (const r1 of l1Recs) {
+      map.set(
+        r1.recordId,
+        matchChildrenByParent(
+          r1,
+          l2Recs,
+          tablesByLevel[0],
+          tablesByLevel[1],
+          l2Cfg
+        )
+      );
+    }
+    return map;
+  }, [config, recordsByLevel, fieldsMapByLevel]);
+
+  const l3ByL2Id = useMemo(() => {
+    const map = new Map<string, SimpleRecord[]>();
+    if (!config) return map;
+    const [, l2Recs, l3Recs] = recordsByLevel;
+    const l3Cfg = config.levels[2];
+    for (const r2 of l2Recs) {
+      map.set(
+        r2.recordId,
+        matchChildrenByParent(
+          r2,
+          l3Recs,
+          tablesByLevel[1],
+          tablesByLevel[2],
+          l3Cfg
+        )
+      );
+    }
+    return map;
+  }, [config, recordsByLevel, fieldsMapByLevel]);
+
+  const l4ByL3Id = useMemo(() => {
+    const map = new Map<string, SimpleRecord[]>();
+    if (!config) return map;
+    const [, , l3Recs, l4Recs] = recordsByLevel;
+    const l4Cfg = config.levels[3];
+    for (const r3 of l3Recs) {
+      map.set(
+        r3.recordId,
+        matchChildrenByParent(
+          r3,
+          l4Recs,
+          tablesByLevel[2],
+          tablesByLevel[3],
+          l4Cfg
+        )
+      );
+    }
+    return map;
+  }, [config, recordsByLevel, fieldsMapByLevel]);
+
+  const getL4RecordsForL3 = useCallback(
+    (r3: SimpleRecord) => l4ByL3Id.get(r3.recordId) || [],
+    [l4ByL3Id]
+  );
+
+  // 辅助：检查某条记录是否满足顶部筛选条（指定 level）
+  const matchesTopFilters = useCallback(
+    (rec: SimpleRecord, level: 0 | 1) => {
+      for (const def of topFilterDefs) {
+        if (def.level !== level) continue;
+        const selectedVal = topFilterValues[def.key];
+        if (!selectedVal) continue;
+        const cellVal = formatCellValue(rec.fields?.[def.field.id], def.field).trim();
+        if (cellVal !== selectedVal) return false;
+      }
+      return true;
+    },
+    [topFilterDefs, topFilterValues]
+  );
+
+  // ===== Level 1 过滤与分组 =====
+  const filteredL1Records = useMemo(() => {
+    if (!config) return [];
+    const l1Recs = recordsByLevel[0];
+    const l1Map = fieldsMapByLevel[0];
+    const kw = (l1Search || '').trim().toLowerCase();
+    return l1Recs.filter((r) => {
+      if (!matchesTopFilters(r, 0)) return false;
+      if (!kw) return true;
+      return Object.entries(r.fields || {}).some(([fid, val]) =>
+        formatCellValue(val, l1Map.get(fid)).toLowerCase().includes(kw)
+      );
+    });
+  }, [config, recordsByLevel, fieldsMapByLevel, l1Search, matchesTopFilters]);
+
+  // ===== Level 1 父子聚合层级 =====
+  const l1Hierarchy = useMemo(() => {
+    if (!config) return buildSelfHierarchy([], undefined, undefined);
+    return buildSelfHierarchy(
+      filteredL1Records,
+      tablesByLevel[0],
+      config.levels[0].selfParentFieldId
+    );
+  }, [config, filteredL1Records, tablesByLevel]);
+
+  const l1NodeByRootId = useMemo(() => {
+    const m = new Map<string, SelfHierarchyNode>();
+    for (const n of l1Hierarchy.nodes) m.set(n.root.recordId, n);
+    return m;
+  }, [l1Hierarchy]);
+
+  const groupedL1 = useMemo(() => {
+    if (!config) return [] as Array<{ groupName: string; nodes: SelfHierarchyNode[] }>;
+    const grpFid = config.levels[0].groupOrFilterFieldId;
+    const grpField = fieldsMapByLevel[0].get(grpFid);
+    const map = new Map<string, SelfHierarchyNode[]>();
+    for (const node of l1Hierarchy.nodes) {
+      const g =
+        (grpFid ? formatCellValue(node.root.fields?.[grpFid], grpField).trim() : '') || '未分组';
+      if (!map.has(g)) map.set(g, []);
+      map.get(g)!.push(node);
+    }
+    return Array.from(map.entries()).map(([groupName, nodes]) => ({ groupName, nodes }));
+  }, [config, l1Hierarchy, fieldsMapByLevel]);
+
+  const selectedL1Record = useMemo(
+    () => recordsByLevel[0].find((r) => r.recordId === selectedL1Id) || null,
+    [recordsByLevel, selectedL1Id]
+  );
+
+  // 当前选中的一级记录集合（父子聚合模式下包含父记录 + 全部子记录）
+  const activeL1Records = useMemo(() => {
+    if (!selectedL1Record) return [] as SimpleRecord[];
+    if (selectedL1Scope === 'aggregate') {
+      const node = l1NodeByRootId.get(selectedL1Record.recordId);
+      if (node) return node.allRecords;
+    }
+    return [selectedL1Record];
+  }, [selectedL1Record, selectedL1Scope, l1NodeByRootId]);
+
+  // ===== Level 2 过滤（先应用 L1 父子聚合归属 + 顶部筛选 + 全局搜索 -> 计算切片计数 -> 再应用切片值） =====
+  const l2BasePool = useMemo(() => {
+    if (!config) return [];
+    const l1FilteredIds = new Set(filteredL1Records.map((r) => r.recordId));
+    const hasL1TopFilter = topFilterDefs.some((d) => d.level === 0 && topFilterValues[d.key]);
+
+    let list: SimpleRecord[];
+    if (activeL1Records.length > 0) {
+      const merged = new Map<string, SimpleRecord>();
+      for (const r1 of activeL1Records) {
+        for (const r2 of l2ByL1Id.get(r1.recordId) || []) {
+          merged.set(r2.recordId, r2);
+        }
+      }
+      list = Array.from(merged.values());
+    } else if (hasL1TopFilter) {
+      const merged = new Map<string, SimpleRecord>();
+      for (const r1Id of l1FilteredIds) {
+        for (const r2 of l2ByL1Id.get(r1Id) || []) {
+          merged.set(r2.recordId, r2);
+        }
+      }
+      list = Array.from(merged.values());
+    } else {
+      list = recordsByLevel[1];
+    }
+
+    const l2Map = fieldsMapByLevel[1];
+    const gkw = globalSearch.trim().toLowerCase();
+
+    return list.filter((r) => {
+      if (!matchesTopFilters(r, 1)) return false;
+      if (!gkw) return true;
+      return Object.entries(r.fields || {}).some(([fid, val]) =>
+        formatCellValue(val, l2Map.get(fid)).toLowerCase().includes(gkw)
+      );
+    });
+  }, [
+    config,
+    filteredL1Records,
+    topFilterDefs,
+    topFilterValues,
+    activeL1Records,
+    l2ByL1Id,
+    recordsByLevel,
+    fieldsMapByLevel,
+    globalSearch,
+    matchesTopFilters,
+  ]);
+
+  /** 二级看板切片胶囊及实时计数 */
+  const l2SlicerOptions = useMemo(() => {
+    if (!activeSlicerField) return [] as Array<{ label: string; count: number }>;
+    const countMap = new Map<string, number>();
+
+    if (activeSlicerField.property?.options?.length) {
+      for (const opt of activeSlicerField.property.options) {
+        countMap.set(opt.name, 0);
+      }
+    }
+
+    for (const r of l2BasePool) {
+      const val = formatCellValue(r.fields?.[activeSlicerField.id], activeSlicerField).trim();
+      if (!val) continue;
+      countMap.set(val, (countMap.get(val) || 0) + 1);
+    }
+
+    return Array.from(countMap.entries())
+      .filter(
+        ([label, cnt]) =>
+          Boolean(label) &&
+          (cnt > 0 || activeSlicerField.property?.options?.some((o) => o.name === label))
+      )
+      .map(([label, count]) => ({ label, count }));
+  }, [activeSlicerField, l2BasePool]);
+
+  /** 应用二级切片后的最终二级列表 */
+  const filteredL2Records = useMemo(() => {
+    if (!l2SlicerVal || !activeSlicerField) return l2BasePool;
+    return l2BasePool.filter(
+      (r) =>
+        formatCellValue(r.fields?.[activeSlicerField.id], activeSlicerField).trim() === l2SlicerVal
+    );
+  }, [l2BasePool, l2SlicerVal, activeSlicerField]);
+
+  // ===== Level 2 父子聚合层级（支持展开子记录与拖拽成子记录） =====
+  const l2Hierarchy = useMemo(() => {
+    if (!config) return buildSelfHierarchy([], undefined, undefined);
+    return buildSelfHierarchy(
+      filteredL2Records,
+      tablesByLevel[1],
+      config.levels[1].selfParentFieldId
+    );
+  }, [config, filteredL2Records, tablesByLevel]);
+
+  const l2NodeByRootId = useMemo(() => {
+    const m = new Map<string, SelfHierarchyNode>();
+    for (const n of l2Hierarchy.nodes) m.set(n.root.recordId, n);
+    return m;
+  }, [l2Hierarchy]);
+
+  const l2TotalPages = Math.max(1, Math.ceil(l2Hierarchy.nodes.length / PAGE_SIZE));
+  const pagedL2Nodes = useMemo(() => {
+    const start = (l2Page - 1) * PAGE_SIZE;
+    return l2Hierarchy.nodes.slice(start, start + PAGE_SIZE);
+  }, [l2Hierarchy.nodes, l2Page]);
+
+  useEffect(() => {
+    setL2Page(1);
+  }, [selectedL1Id, selectedL1Scope, globalSearch, l2SlicerVal, topFilterValues]);
+
+  // 当二级列表变化时自动选中第一条
+  useEffect(() => {
+    if (filteredL2Records.length === 0) {
       setSelectedL2Id(null);
       return;
     }
-    if (!selectedL2Id || !l2Filtered.some((r) => r.recordId === selectedL2Id)) {
-      setSelectedL2Id(l2Filtered[0].recordId);
+    if (!selectedL2Id || !filteredL2Records.some((r) => r.recordId === selectedL2Id)) {
+      const firstId = l2Hierarchy.nodes[0]?.root.recordId || filteredL2Records[0].recordId;
+      setSelectedL2Id(firstId);
+      setSelectedL2Scope('aggregate');
     }
-  }, [l2Filtered, selectedL2Id]);
+  }, [filteredL2Records, l2Hierarchy.nodes, selectedL2Id]);
 
   const selectedL2Record = useMemo(
-    () => l2RecordsAll.find((r) => r.recordId === selectedL2Id),
-    [l2RecordsAll, selectedL2Id]
+    () => recordsByLevel[1].find((r) => r.recordId === selectedL2Id) || null,
+    [recordsByLevel, selectedL2Id]
   );
 
-  // ===== Level 3 scoped by selected L2 =====
-  const l3Linked = useMemo(() => {
-    if (!config || !selectedL2Record || !config.levels[2].parentLinkFieldId) return [];
-    return matchChildrenByParent(
-      selectedL2Record,
-      l3RecordsAll,
-      levelTables[1],
-      levelTables[2],
-      config.levels[2]
-    );
-  }, [l3RecordsAll, selectedL2Record, config, levelTables]);
+  // 当前选中的二级记录集合（选中父记录时自动汇总父+全部子记录的三四级数据）
+  const activeL2Records = useMemo(() => {
+    if (!selectedL2Record) return [] as SimpleRecord[];
+    if (selectedL2Scope === 'aggregate') {
+      const node = l2NodeByRootId.get(selectedL2Record.recordId);
+      if (node) return node.allRecords;
+    }
+    return [selectedL2Record];
+  }, [selectedL2Record, selectedL2Scope, l2NodeByRootId]);
 
-  useEffect(() => {
-    if (l3Linked.length === 0) {
-      setSelectedL3Id(null);
-      return;
+  // 反查当前二级记录所属的一级记录（用于全览弹窗）
+  const parentL1OfSelectedL2 = useMemo(() => {
+    if (selectedL1Record) return selectedL1Record;
+    if (!selectedL2Record) return null;
+    for (const r1 of recordsByLevel[0]) {
+      if ((l2ByL1Id.get(r1.recordId) || []).some((r2) => r2.recordId === selectedL2Record.recordId)) {
+        return r1;
+      }
     }
-    if (!selectedL3Id || !l3Linked.some((r) => r.recordId === selectedL3Id)) {
-      setSelectedL3Id(l3Linked[0].recordId);
+    return null;
+  }, [selectedL1Record, selectedL2Record, recordsByLevel, l2ByL1Id]);
+
+  // ===== Level 3 列表（聚合当前选中二级父记录及其全部子记录下的三级数据） =====
+  const filteredL3Records = useMemo(() => {
+    if (activeL2Records.length === 0) return [];
+    const merged = new Map<string, SimpleRecord>();
+    for (const r2 of activeL2Records) {
+      for (const r3 of l3ByL2Id.get(r2.recordId) || []) {
+        merged.set(r3.recordId, r3);
+      }
     }
-  }, [l3Linked, selectedL3Id]);
+    return Array.from(merged.values());
+  }, [activeL2Records, l3ByL2Id]);
 
   const selectedL3Record = useMemo(
-    () => l3Linked.find((r) => r.recordId === selectedL3Id),
-    [l3Linked, selectedL3Id]
+    () => filteredL3Records.find((r) => r.recordId === selectedL3Id) || null,
+    [filteredL3Records, selectedL3Id]
   );
 
-  // ===== Level 4 scoped by selected L3 =====
-  const l4Linked = useMemo(() => {
-    if (!config || !selectedL3Record || !config.levels[3].parentLinkFieldId) return [];
-    return matchChildrenByParent(
-      selectedL3Record,
-      l4RecordsAll,
-      levelTables[2],
-      levelTables[3],
-      config.levels[3]
-    );
-  }, [l4RecordsAll, selectedL3Record, config, levelTables]);
+  // ===== 辅助：为一组 L1 记录计算微缩状态统计（如 "3商场 · 99项目 · 待找60 · 运营25"） =====
+  const buildL1SummaryForRecords = useCallback(
+    (l1List: SimpleRecord[], includeStoreCount: boolean) => {
+      if (!config) return '';
+      const merged = new Map<string, SimpleRecord>();
+      for (const r1 of l1List) {
+        for (const r2 of l2ByL1Id.get(r1.recordId) || []) {
+          merged.set(r2.recordId, r2);
+        }
+      }
+      const children = Array.from(merged.values());
+      const l1Alias = config.levels[0].tableAlias || '项';
+      const l2Alias = config.levels[1].tableAlias.replace('看板', '') || '项';
+      const prefix = includeStoreCount ? `${l1List.length}${l1Alias} · ` : '';
 
-  // ===== Create / Edit / Toggle Checkbox / Delete =====
+      if (children.length === 0) return `${prefix}0${l2Alias}`;
+      if (!activeSlicerField) return `${prefix}${children.length}${l2Alias}`;
+      const counts = new Map<string, number>();
+      for (const c of children) {
+        const v = formatCellValue(c.fields?.[activeSlicerField.id], activeSlicerField).trim();
+        if (v) counts.set(v, (counts.get(v) || 0) + 1);
+      }
+      const topParts = Array.from(counts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 3)
+        .map(([k, v]) => `${k}${v}`);
+      return topParts.length > 0
+        ? `${prefix}${children.length}${l2Alias} · ${topParts.join(' · ')}`
+        : `${prefix}${children.length}${l2Alias}`;
+    },
+    [l2ByL1Id, config, activeSlicerField]
+  );
+
+  /** 表2拖拽放置为子记录（或移出父级恢复为顶级记录） */
+  const handleDropL2AsChild = async (draggedId: string, targetParentId: string | null) => {
+    setDraggingL2Id(null);
+    setDropTargetL2Id(null);
+    if (!config || !permissions[1].canEdit) return;
+    const l2Cfg = config.levels[1];
+    const selfFid = l2Cfg.selfParentFieldId;
+    const l2Table = tablesByLevel[1];
+    if (!selfFid || !l2Table) return;
+    if (targetParentId === draggedId) return;
+    if (targetParentId && l2Hierarchy.descendantsMap.get(draggedId)?.has(targetParentId)) {
+      Toast.warning('不能将父记录拖入自己的子记录中');
+      return;
+    }
+
+    const field = l2Table.fields.find((f) => f.id === selfFid);
+    if (!field) return;
+
+    const targetRec = targetParentId
+      ? recordsByLevel[1].find((r) => r.recordId === targetParentId)
+      : null;
+    const draggedRec = recordsByLevel[1].find((r) => r.recordId === draggedId);
+    if (!draggedRec) return;
+
+    // 构造写回飞书的字段值
+    let nextVal: any = null;
+    if (targetRec) {
+      if (isLinkField(field)) {
+        nextVal = [targetRec.recordId];
+      } else {
+        const tVal = formatCellValue(targetRec.fields?.[selfFid], field).trim();
+        const fallbackTitle = formatCellValue(
+          targetRec.fields?.[l2Cfg.titleFieldId],
+          fieldsMapByLevel[1].get(l2Cfg.titleFieldId)
+        ).trim();
+        nextVal = tVal || fallbackTitle || targetRec.recordId;
+      }
+    } else {
+      nextVal = isLinkField(field) ? [] : null;
+    }
+
+    // 乐观更新本地数据
+    setRecordsByTable((prev) => ({
+      ...prev,
+      [l2Cfg.tableId]: (prev[l2Cfg.tableId] || []).map((r) =>
+        r.recordId === draggedId ? { ...r, fields: { ...r.fields, [selfFid]: nextVal } } : r
+      ),
+    }));
+
+    if (targetParentId) {
+      setExpandedL2Parents((prev) => ({ ...prev, [targetParentId]: true }));
+    }
+
+    const dTitle =
+      formatCellValue(
+        draggedRec.fields?.[l2Cfg.titleFieldId],
+        fieldsMapByLevel[1].get(l2Cfg.titleFieldId)
+      ) || '该记录';
+    const tTitle = targetRec
+      ? formatCellValue(
+          targetRec.fields?.[l2Cfg.titleFieldId],
+          fieldsMapByLevel[1].get(l2Cfg.titleFieldId)
+        ) || '目标记录'
+      : '';
+
+    if (isDemoMode || !activeBaseRef.current) {
+      Toast.success(
+        targetParentId
+          ? `已将「${dTitle}」设为「${tTitle}」的子记录（演示）`
+          : `已将「${dTitle}」移出为顶级记录（演示）`
+      );
+      return;
+    }
+
+    try {
+      const tbl = await activeBaseRef.current.getTableById(l2Cfg.tableId);
+      await tbl.setRecord(draggedId, { fields: { [selfFid]: nextVal } });
+      Toast.success(
+        targetParentId
+          ? `已将「${dTitle}」设为「${tTitle}」的子记录`
+          : `已将「${dTitle}」移出为顶级记录`
+      );
+    } catch (err: any) {
+      Toast.error(err?.message || '更新父子关系失败，请检查表格编辑权限');
+      await loadRecordsAndPermissions(activeBaseRef.current, config, tables);
+    }
+  };
+
+  // ===== 快捷操作：重置筛选 / 导出 CSV / 切换列显隐 =====
+  const handleResetAllFilters = () => {
+    setGlobalSearch('');
+    setTopFilterValues({});
+    setL1Search('');
+    setL2SlicerVal('');
+    setL2Page(1);
+  };
+
+  const hasAnyActiveFilter =
+    Boolean(globalSearch.trim()) ||
+    Boolean(l1Search.trim()) ||
+    Boolean(l2SlicerVal) ||
+    Object.values(topFilterValues).some(Boolean);
+
+  const handleToggleL2Column = (fieldId: string, visible: boolean) => {
+    if (!config || !tablesByLevel[1]) return;
+    const synced = reconcileDisplayFields(config.levels[1].displayFields, tablesByLevel[1].fields);
+    const nextDisplay = synced.map((d) => (d.fieldId === fieldId ? { ...d, visible } : d));
+    const nextLevels = [...config.levels] as FourTablePluginConfig['levels'];
+    nextLevels[1] = { ...nextLevels[1], displayFields: nextDisplay };
+    patchConfig({ levels: nextLevels });
+  };
+
+  const handleExportL2Csv = () => {
+    if (!config) return;
+    const cols = visibleFieldsByLevel[1];
+    const l2Map = fieldsMapByLevel[1];
+    const header = cols.map((c) => `"${getFieldLabel(c, l2Map).replace(/"/g, '""')}"`).join(',');
+    const rows = filteredL2Records.map((r) =>
+      cols
+        .map((c) => {
+          const v = formatCellValue(r.fields?.[c.fieldId], l2Map.get(c.fieldId));
+          return `"${String(v).replace(/"/g, '""')}"`;
+        })
+        .join(',')
+    );
+    const csv = '\uFEFF' + [header, ...rows].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${config.levels[1].tableAlias || '数据导出'}_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    Toast.success(`已导出 ${filteredL2Records.length} 条记录`);
+  };
+
+  // ===== 拖拽调整左右栏宽度与二级列宽 =====
+  const startResize = (
+    e: React.MouseEvent,
+    type: 'l1' | 'right' | 'col',
+    colFieldId?: string,
+    startColW?: number
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsResizing(true);
+    const startX = e.clientX;
+    const initL1 = l1Width;
+    const initRight = rightPanelWidth;
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startX;
+      if (type === 'l1') {
+        setL1Width(Math.max(180, Math.min(340, initL1 + dx)));
+      } else if (type === 'right') {
+        setRightPanelWidth(Math.max(300, Math.min(540, initRight - dx)));
+      } else if (type === 'col' && colFieldId) {
+        const nextW = Math.max(64, Math.min(420, (startColW || 110) + dx));
+        setL2ColumnWidths((prev) => ({ ...prev, [colFieldId]: nextW }));
+      }
+    };
+
+    const onUp = () => {
+      setIsResizing(false);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (type === 'l1') patchConfig({ l1Width });
+      if (type === 'right') patchConfig({ rightPanelWidth });
+      if (type === 'col') patchConfig({ l2ColumnWidths });
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // ===== CRUD：勾选框快捷回写 / 新增 / 编辑 / 删除 =====
+  const handleToggleCheckbox = async (
+    level: LevelIndex,
+    rec: SimpleRecord,
+    fieldId: string,
+    checked: boolean
+  ) => {
+    if (!config || !permissions[level].canEdit) return;
+    const tid = config.levels[level].tableId;
+    if (!tid) return;
+
+    setRecordsByTable((prev) => ({
+      ...prev,
+      [tid]: (prev[tid] || []).map((r) =>
+        r.recordId === rec.recordId ? { ...r, fields: { ...r.fields, [fieldId]: checked } } : r
+      ),
+    }));
+
+    if (isDemoMode || !activeBaseRef.current) return;
+    try {
+      const tbl = await activeBaseRef.current.getTableById(tid);
+      await tbl.setRecord(rec.recordId, { fields: { [fieldId]: checked } });
+    } catch {
+      Toast.error('回写勾选状态失败，请检查编辑权限');
+      await loadRecordsAndPermissions(activeBaseRef.current, config, tables);
+    }
+  };
+
+  const handleDeleteRecord = async (level: LevelIndex, rec: SimpleRecord) => {
+    if (!config) return;
+    const tid = config.levels[level].tableId;
+    if (!tid) return;
+    try {
+      if (!isDemoMode && activeBaseRef.current) {
+        const tbl = await activeBaseRef.current.getTableById(tid);
+        await tbl.deleteRecord(rec.recordId);
+      }
+      setRecordsByTable((prev) => ({
+        ...prev,
+        [tid]: (prev[tid] || []).filter((r) => r.recordId !== rec.recordId),
+      }));
+      Toast.success('已删除记录');
+    } catch {
+      Toast.error('删除失败，请检查表格删除权限');
+    }
+  };
+
+  const openAddModal = (level: LevelIndex, overrideParentL3Id?: string) => {
+    if (overrideParentL3Id) setSelectedL3Id(overrideParentL3Id);
+    setModalState({ mode: 'add', level, record: null, overrideParentL3Id });
+  };
+
+  const openEditModal = (level: LevelIndex, rec: SimpleRecord) => {
+    setModalState({ mode: 'edit', level, record: rec });
+  };
+
   const handleSubmitModal = async (valuesByFieldId: Record<string, any>) => {
     if (!config || !modalState) return;
-    const { mode, level, record } = modalState;
-    const lvl = config.levels[level];
-    const tblMeta = levelTables[level];
-    if (!lvl.tableId || !tblMeta) return;
+    const { mode, level, record, overrideParentL3Id } = modalState;
+    const lvlCfg = config.levels[level];
+    const tblMeta = tablesByLevel[level];
+    if (!lvlCfg.tableId || !tblMeta) return;
 
     setSubmittingRecord(true);
     try {
-      if (mode === 'edit' && record) {
-        const allowed = new Set(lvl.editableFieldIds || []);
-        const fieldsToWrite = buildFeishuFieldsPayload(tblMeta, valuesByFieldId, allowed, true);
-        if (isDemoMode) {
-          setRecordsByTable((prev) => ({
-            ...prev,
-            [lvl.tableId]: (prev[lvl.tableId] || []).map((r) =>
-              r.recordId === record.recordId
-                ? { ...r, fields: { ...r.fields, ...fieldsToWrite } }
-                : r
-            ),
-          }));
-        } else if (activeBaseRef.current && Object.keys(fieldsToWrite).length > 0) {
-          const tbl = await activeBaseRef.current.getTableById(lvl.tableId);
-          await tbl.setRecord(record.recordId, { fields: fieldsToWrite });
-          setRecordsByTable((prev) => ({
-            ...prev,
-            [lvl.tableId]: (prev[lvl.tableId] || []).map((r) =>
-              r.recordId === record.recordId
-                ? { ...r, fields: { ...r.fields, ...fieldsToWrite } }
-                : r
-            ),
-          }));
+      // 自动注入上级关联值
+      const payloadValues: Record<string, any> = { ...valuesByFieldId };
+      let parentRec: SimpleRecord | null = null;
+      if (mode === 'add' && level > 0 && lvlCfg.parentLinkFieldId) {
+        if (level === 1) parentRec = selectedL1Record;
+        else if (level === 2) parentRec = selectedL2Record;
+        else if (level === 3) {
+          parentRec = overrideParentL3Id
+            ? filteredL3Records.find((r) => r.recordId === overrideParentL3Id) || selectedL3Record
+            : selectedL3Record;
         }
-        Toast.success('已保存修改');
-      } else {
-        const fieldsToWrite = buildFeishuFieldsPayload(tblMeta, valuesByFieldId, undefined, false);
-        const parentRec =
-          level === 1
-            ? selectedL1Record
-            : level === 2
-              ? selectedL2Record
-              : level === 3
-                ? selectedL3Record
-                : undefined;
+      }
 
-        if (parentRec && lvl.parentLinkFieldId) {
-          const childLinkField = tblMeta.fields.find((f) => f.id === lvl.parentLinkFieldId);
-          if (isLinkField(childLinkField)) {
-            fieldsToWrite[lvl.parentLinkFieldId] = isDemoMode
-              ? [{ record_id: parentRec.recordId }]
-              : [parentRec.recordId];
-          } else if (childLinkField && level > 0) {
-            const pTable = levelTables[level - 1];
-            const pMatchFid =
-              lvl.parentMatchFieldId ||
-              pTable?.fields.find((f) => f.isPrimary)?.id ||
-              pTable?.fields[0]?.id ||
-              '';
-            const pVal = formatCellValue(
-              parentRec.fields[pMatchFid],
-              levelFieldMaps[level - 1].get(pMatchFid)
-            );
-            if (pVal) fieldsToWrite[lvl.parentLinkFieldId] = [{ type: 'text', text: pVal }];
+      const fieldsPayload = buildFeishuFieldsPayload(tblMeta, payloadValues, undefined, mode === 'edit');
+
+      if (mode === 'add' && level > 0 && lvlCfg.parentLinkFieldId && parentRec) {
+        const linkField = fieldsMapByLevel[level].get(lvlCfg.parentLinkFieldId);
+        if (linkField && isLinkField(linkField)) {
+          fieldsPayload[linkField.id] = [parentRec.recordId];
+        } else if (linkField && lvlCfg.parentMatchFieldId) {
+          const pField = fieldsMapByLevel[level - 1].get(lvlCfg.parentMatchFieldId);
+          const matchVal = formatCellValue(parentRec.fields?.[lvlCfg.parentMatchFieldId], pField);
+          if (matchVal) fieldsPayload[linkField.id] = matchVal;
+        }
+      }
+
+      if (isDemoMode || !activeBaseRef.current) {
+        const newId = mode === 'edit' && record ? record.recordId : `demo_${Date.now()}`;
+        setRecordsByTable((prev) => {
+          const list = prev[lvlCfg.tableId] || [];
+          if (mode === 'edit' && record) {
+            return {
+              ...prev,
+              [lvlCfg.tableId]: list.map((r) =>
+                r.recordId === record.recordId
+                  ? { ...r, fields: { ...r.fields, ...fieldsPayload } }
+                  : r
+              ),
+            };
           }
-        }
-
-        if (isDemoMode) {
-          const newRec: SimpleRecord = {
-            recordId: `demo_${Date.now()}`,
-            fields: fieldsToWrite,
+          return {
+            ...prev,
+            [lvlCfg.tableId]: [{ recordId: newId, fields: fieldsPayload }, ...list],
           };
-          setRecordsByTable((prev) => ({
-            ...prev,
-            [lvl.tableId]: [newRec, ...(prev[lvl.tableId] || [])],
-          }));
-          if (level === 0) setSelectedL1Id(newRec.recordId);
-          if (level === 1) setSelectedL2Id(newRec.recordId);
-          if (level === 2) setSelectedL3Id(newRec.recordId);
-        } else if (activeBaseRef.current) {
-          const tbl = await activeBaseRef.current.getTableById(lvl.tableId);
-          const newRecId = await tbl.addRecord({ fields: fieldsToWrite });
-          await loadRecordsAndPermissions(activeBaseRef.current, config, tables);
-          if (typeof newRecId === 'string') {
-            if (level === 0) setSelectedL1Id(newRecId);
-            if (level === 1) setSelectedL2Id(newRecId);
-            if (level === 2) setSelectedL3Id(newRecId);
-          }
-        }
-        Toast.success(`已新增${lvl.tableAlias || '记录'}并自动关联`);
+        });
+        Toast.success(mode === 'edit' ? '已保存修改（演示）' : '已新增记录（演示）');
+        setModalState(null);
+        return;
+      }
+
+      const tbl = await activeBaseRef.current.getTableById(lvlCfg.tableId);
+      if (mode === 'edit' && record) {
+        await tbl.setRecord(record.recordId, { fields: fieldsPayload });
+        Toast.success('修改已保存');
+      } else {
+        await tbl.addRecord({ fields: fieldsPayload });
+        Toast.success('新增成功');
       }
       setModalState(null);
+      await loadRecordsAndPermissions(activeBaseRef.current, config, tables);
     } catch (err: any) {
-      Toast.error(`操作失败：${err?.message || '请检查权限'}`);
-      throw err;
+      Toast.error(err?.message || '提交失败，请检查字段格式或编辑权限');
     } finally {
       setSubmittingRecord(false);
     }
   };
 
-  const handleToggleCheckbox = async (levelIdx: LevelIndex, rec: SimpleRecord) => {
-    if (!config) return;
-    const lvl = config.levels[levelIdx];
-    const fid = lvl.checkboxFieldId;
-    if (!fid || !permissions[levelIdx].canEdit) return;
-    const nextVal = !Boolean(rec.fields[fid]);
-    try {
-      if (!isDemoMode && activeBaseRef.current) {
-        const tbl = await activeBaseRef.current.getTableById(lvl.tableId);
-        await tbl.setCellValue(fid, rec.recordId, nextVal);
-      }
-      setRecordsByTable((prev) => ({
-        ...prev,
-        [lvl.tableId]: (prev[lvl.tableId] || []).map((r) =>
-          r.recordId === rec.recordId ? { ...r, fields: { ...r.fields, [fid]: nextVal } } : r
-        ),
-      }));
-    } catch {
-      Toast.error('更新勾选状态失败，请检查权限');
-    }
-  };
-
-  const handleDeleteRecord = async (levelIdx: LevelIndex, recordId: string) => {
-    if (!config || !permissions[levelIdx].canEdit) return;
-    const lvl = config.levels[levelIdx];
-    if (!lvl.tableId) return;
-    try {
-      if (isDemoMode) {
-        setRecordsByTable((prev) => ({
-          ...prev,
-          [lvl.tableId]: (prev[lvl.tableId] || []).filter((r) => r.recordId !== recordId),
-        }));
-      } else if (activeBaseRef.current) {
-        const tbl = await activeBaseRef.current.getTableById(lvl.tableId);
-        await tbl.deleteRecord(recordId);
-        await loadRecordsAndPermissions(activeBaseRef.current, config, tables);
-      }
-      Toast.success('已删除记录');
-    } catch {
-      Toast.error('删除失败，请检查权限');
-    }
-  };
-
+  // ===== 渲染状态 =====
   if (loading && !config) {
     return (
-      <div className="feishu-center-box" style={{ height: '100vh' }}>
-        <Spin tip="正在从飞书多维表格加载四表联动数据..." />
+      <div className="wb-loading-screen">
+        <Spin size="large" tip="正在加载四表联动作业台..." />
       </div>
     );
   }
 
-  if (loadError) {
+  if (loadError && !config) {
     return (
-      <div className="feishu-center-box" style={{ height: '100vh' }}>
-        <Empty title="未能读取多维表格数据" description={loadError}>
-          <Button theme="solid" type="primary" onClick={() => initWorkspace()}>
-            重新加载
-          </Button>
-        </Empty>
+      <div className="wb-loading-screen">
+        <Empty description={loadError} />
+        <Button onClick={initWorkspace} icon={<IconRefresh />}>
+          重新加载
+        </Button>
       </div>
     );
   }
 
-  if (!config) {
-    return (
-      <div className="feishu-center-box" style={{ height: '100vh' }}>
-        <Empty title="未检测到多维表格数据" />
-      </div>
-    );
-  }
+  if (!config) return null;
 
-  const [lvl1, lvl2, lvl3, lvl4] = config.levels;
-  const l1VisibleFields = lvl1.displayFields.filter(
-    (d) => d.visible && d.fieldId !== lvl1.titleFieldId && levelFieldMaps[0].has(d.fieldId)
-  );
-  const l2VisibleCols = lvl2.displayFields.filter(
-    (d) => d.visible && levelFieldMaps[1].has(d.fieldId)
-  );
-  const l3VisibleFields = lvl3.displayFields.filter(
-    (d) =>
-      d.visible &&
-      d.fieldId !== lvl3.titleFieldId &&
-      d.fieldId !== lvl3.checkboxFieldId &&
-      levelFieldMaps[2].has(d.fieldId)
-  );
-  const l4VisibleFields = lvl4.displayFields.filter(
-    (d) =>
-      d.visible &&
-      d.fieldId !== lvl4.titleFieldId &&
-      d.fieldId !== lvl4.checkboxFieldId &&
-      levelFieldMaps[3].has(d.fieldId)
-  );
+  const [l1Cfg, l2Cfg, l3Cfg, l4Cfg] = config.levels;
+  const [l1FieldsMap, l2FieldsMap, l3FieldsMap, l4FieldsMap] = fieldsMapByLevel;
+  const [l1VisFields, l2VisFields, l3VisFields, l4VisFields] = visibleFieldsByLevel;
 
-  const canEditLevel = (idx: LevelIndex) =>
-    config.levels[idx].enableEdit !== false &&
-    permissions[idx].canEdit &&
-    (config.levels[idx].editableFieldIds?.length || 0) > 0;
-
-  const l2ResolvedWidths = (() => {
-    const map: Record<string, number> = {};
-    let total = 0;
-    for (const col of l2VisibleCols) {
-      const f = levelFieldMaps[1].get(col.fieldId);
-      const w =
-        l2ColumnWidths[col.fieldId] ||
-        getDefaultColWidth(f, col.fieldId === lvl2.titleFieldId);
-      map[col.fieldId] = w;
-      total += w;
-    }
-    if (canEditLevel(1)) {
-      total += 52;
-    }
-    return { map, total };
-  })();
-
-  const l2FilterFieldLabel = lvl2.groupOrFilterFieldId
-    ? levelFieldMaps[1].get(lvl2.groupOrFilterFieldId)?.name || '筛选'
+  const selectedL1Title = selectedL1Record
+    ? formatCellValue(selectedL1Record.fields?.[l1Cfg.titleFieldId], l1FieldsMap.get(l1Cfg.titleFieldId)) || '未命名'
+    : '';
+  const selectedL2Title = selectedL2Record
+    ? formatCellValue(selectedL2Record.fields?.[l2Cfg.titleFieldId], l2FieldsMap.get(l2Cfg.titleFieldId)) || '未命名'
     : '';
 
-  const renderCardList = (
-    levelIdx: 2 | 3,
-    records: SimpleRecord[],
-    selectedId: string | null,
-    onSelect?: (id: string) => void
-  ) => {
-    const lvl = config.levels[levelIdx];
-    const fMap = levelFieldMaps[levelIdx];
-    const perm = permissions[levelIdx];
-    const visFields = levelIdx === 2 ? l3VisibleFields : l4VisibleFields;
-    const gridCols = lvl.cardGridColumns || (levelIdx === 2 ? 4 : 3);
-    const editable = canEditLevel(levelIdx);
-    const checkboxFid = lvl.checkboxFieldId || '';
-    const checkboxField = checkboxFid ? fMap.get(checkboxFid) : undefined;
+  const totalL4ForSelectedL2 = filteredL3Records.reduce(
+    (sum, r3) => sum + getL4RecordsForL3(r3).length,
+    0
+  );
 
-    if (!perm.readable) {
-      return (
-        <div className="feishu-center-box" style={{ minHeight: 120 }}>
-          <Empty
-            title={`无权查看${lvl.tableAlias}`}
-            description={perm.error || '请在飞书应用权限中开启查看权限'}
-          />
-        </div>
-      );
-    }
+  // 计算弹窗上级上下文
+  const modalParentContext = (() => {
+    if (!modalState || modalState.level === 0) return { title: undefined, alias: undefined };
+    if (modalState.level === 1) return { title: selectedL1Title, alias: l1Cfg.tableAlias };
+    if (modalState.level === 2) return { title: selectedL2Title, alias: l2Cfg.tableAlias };
+    const p3 = modalState.overrideParentL3Id
+      ? filteredL3Records.find((r) => r.recordId === modalState.overrideParentL3Id) || selectedL3Record
+      : selectedL3Record;
+    const p3Title = p3
+      ? formatCellValue(p3.fields?.[l3Cfg.titleFieldId], l3FieldsMap.get(l3Cfg.titleFieldId))
+      : '';
+    return { title: p3Title, alias: l3Cfg.tableAlias };
+  })();
 
-    if (records.length === 0) {
-      return (
-        <div className="feishu-center-box" style={{ minHeight: 110 }}>
-          <Empty
-            title={`暂无关联的${lvl.tableAlias}`}
-            description={
-              lvl.enableAdd !== false && perm.canAdd
-                ? `点击右上角「${lvl.addButtonText || `新增${lvl.tableAlias}`}」新建`
-                : undefined
-            }
-          />
-        </div>
-      );
-    }
+  // 列管理浮层内容
+  const columnManagerContent = (
+    <div className="col-mgr-pop">
+      <div className="col-mgr-hd">显示列设置（{l2Cfg.tableAlias}）</div>
+      <div className="col-mgr-list">
+        {tablesByLevel[1] &&
+          reconcileDisplayFields(l2Cfg.displayFields, tablesByLevel[1].fields)
+            .filter((d) => !isLinkField(l2FieldsMap.get(d.fieldId)))
+            .map((df) => (
+              <label key={df.fieldId} className="col-mgr-item">
+                <Checkbox
+                  checked={df.visible}
+                  onChange={(e) => handleToggleL2Column(df.fieldId, Boolean(e.target.checked))}
+                />
+                <span>{getFieldLabel(df, l2FieldsMap)}</span>
+              </label>
+            ))}
+      </div>
+    </div>
+  );
 
-    return (
-      <div className="card-list">
-        {records.map((rec) => {
-          const isSelected = selectedId === rec.recordId;
-          const cardTitle = getRecordTitle(levelIdx, rec);
-          const statusText = lvl.statusFieldId
-            ? formatCellValue(rec.fields[lvl.statusFieldId], fMap.get(lvl.statusFieldId))
-            : '';
-          const checkedVal = checkboxFid ? Boolean(rec.fields[checkboxFid]) : false;
-
-          return (
-            <div
-              key={rec.recordId}
-              className={`feishu-detail-card ${isSelected ? 'card-active' : ''} ${onSelect ? 'clickable' : ''}`}
-              onClick={() => onSelect?.(rec.recordId)}
+  return (
+    <div className={`wb-root ${isResizing ? 'is-resizing' : ''}`}>
+      {/* 主内容区（含顶部筛选条 + 三栏工作台） */}
+      <div className="wb-main-shell">
+        {/* ===== 顶部全局筛选条（参考小区团购工作台 V2.1.0 rc25） ===== */}
+        <header className="wb-topbar">
+          <div className="wb-topbar-search">
+            <Input
+              size="small"
+              prefix={<IconSearch size="small" />}
+              showClear
+              placeholder={`搜索${l2Cfg.tableAlias}名称/备注...`}
+              value={globalSearch}
+              onChange={setGlobalSearch}
+              style={{ width: 170 }}
+            />
+            <button
+              type="button"
+              className={`wb-reset-btn ${hasAnyActiveFilter ? 'active' : ''}`}
+              onClick={handleResetAllFilters}
             >
-              <div className="resource-card-top">
-                <div className="detail-title-pill">
-                  <span className="detail-title-text" title={cardTitle}>
-                    {cardTitle}
-                  </span>
-                  {editable && (
-                    <Tooltip content="编辑记录">
+              重置
+            </button>
+          </div>
+
+          <div className="wb-topbar-filters">
+            {topFilterDefs.map((def) => {
+              const val = topFilterValues[def.key] || '';
+              return (
+                <Select
+                  key={def.key}
+                  size="small"
+                  showClear
+                  filter
+                  placeholder={def.field.name}
+                  value={val || undefined}
+                  onChange={(v) =>
+                    setTopFilterValues((prev) => ({
+                      ...prev,
+                      [def.key]: v ? String(v) : '',
+                    }))
+                  }
+                  className={`wb-top-filter-select ${val ? 'has-val' : ''}`}
+                  optionList={def.options.map((opt) => ({ value: opt, label: opt }))}
+                />
+              );
+            })}
+          </div>
+        </header>
+
+        {/* ===== 三栏 1 → 2 → (3+4嵌套) 工作台 ===== */}
+        <div className="wb-columns" ref={workbenchRef}>
+          {/* ===== 第 1 栏：一级表左侧导航（商场） ===== */}
+          <aside
+            className={`wb-panel wb-l1-panel ${l1Collapsed ? 'collapsed' : ''}`}
+            style={{ width: l1Collapsed ? 42 : l1Width }}
+          >
+            {l1Collapsed ? (
+              <div className="wb-l1-collapsed-strip">
+                <Tooltip content={`展开${l1Cfg.tableAlias}`} position="right">
+                  <Button
+                    size="small"
+                    theme="borderless"
+                    icon={<IconChevronRight />}
+                    onClick={() => setL1Collapsed(false)}
+                  />
+                </Tooltip>
+                <div className="wb-l1-vertical-label">{l1Cfg.tableAlias}</div>
+              </div>
+            ) : (
+              <>
+                <div className="wb-l1-hd">
+                  <span className="wb-l1-title">{l1Cfg.tableAlias}</span>
+                  <Input
+                    size="small"
+                    showClear
+                    placeholder="搜索..."
+                    value={l1Search}
+                    onChange={setL1Search}
+                    className="wb-l1-search-input"
+                  />
+                  <div className="wb-l1-hd-ops">
+                    {l1Cfg.enableAdd && permissions[0].canAdd && (
+                      <Tooltip content={l1Cfg.addButtonText || `新增${l1Cfg.tableAlias}`}>
+                        <button
+                          type="button"
+                          className="wb-icon-btn accent"
+                          onClick={() => openAddModal(0)}
+                        >
+                          <IconPlus size="small" />
+                        </button>
+                      </Tooltip>
+                    )}
+                    <Tooltip content="收起左侧栏">
                       <button
                         type="button"
-                        className="detail-edit-btn"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setModalState({ mode: 'edit', level: levelIdx, record: rec });
-                        }}
+                        className="wb-icon-btn"
+                        onClick={() => setL1Collapsed(true)}
                       >
-                        <IconEdit size="small" />
+                        <IconChevronLeft size="small" />
                       </button>
                     </Tooltip>
+                  </div>
+                </div>
+
+                {/* 全部一级汇总卡片 */}
+                <div
+                  className={`wb-l1-all-card ${selectedL1Id === null ? 'active' : ''}`}
+                  onClick={() => setSelectedL1Id(null)}
+                >
+                  <div className="wb-l1-all-top">
+                    <span>全部{l1Cfg.tableAlias}</span>
+                    <span className="wb-count-pill">{recordsByLevel[1].length}</span>
+                  </div>
+                  <div className="wb-l1-all-sub">
+                    {filteredL1Records.length} {l1Cfg.tableAlias} · {recordsByLevel[1].length}{' '}
+                    {l2Cfg.tableAlias.replace('看板', '')}
+                  </div>
+                </div>
+
+                {/* 可折叠分组列表 */}
+                <div className="wb-l1-list">
+                  {groupedL1.length === 0 ? (
+                    <Empty description={`暂无${l1Cfg.tableAlias}`} style={{ padding: 24 }} />
+                  ) : (
+                    groupedL1.map((grp) => {
+                      const isFolded = Boolean(collapsedGroups[grp.groupName]);
+                      return (
+                        <div key={grp.groupName} className="wb-l1-group">
+                          <button
+                            type="button"
+                            className="wb-l1-group-hd"
+                            onClick={() =>
+                              setCollapsedGroups((prev) => ({
+                                ...prev,
+                                [grp.groupName]: !prev[grp.groupName],
+                              }))
+                            }
+                          >
+                            <span className="wb-l1-group-name">
+                              {isFolded ? (
+                                <IconChevronRight size="extra-small" />
+                              ) : (
+                                <IconChevronDown size="extra-small" />
+                              )}
+                              <span>{grp.groupName}</span>
+                            </span>
+                            <span className="wb-l1-group-cnt">{grp.nodes.length}</span>
+                          </button>
+
+                          {!isFolded && (
+                            <div className="wb-l1-group-items">
+                              {grp.nodes.map((node) => {
+                                const rec = node.root;
+                                const hasChildren = node.children.length > 0;
+                                const isExpanded = Boolean(expandedL1Parents[rec.recordId]);
+                                const title =
+                                  formatCellValue(
+                                    rec.fields?.[l1Cfg.titleFieldId],
+                                    l1FieldsMap.get(l1Cfg.titleFieldId)
+                                  ) || '未命名';
+                                const isAggSel =
+                                  selectedL1Id === rec.recordId && selectedL1Scope === 'aggregate';
+                                const summary = buildL1SummaryForRecords(
+                                  node.allRecords,
+                                  hasChildren
+                                );
+
+                                return (
+                                  <div key={rec.recordId} className="wb-l1-node">
+                                    <div
+                                      className={`wb-l1-item ${isAggSel ? 'active' : ''}`}
+                                      onClick={() => {
+                                        setSelectedL1Id(rec.recordId);
+                                        setSelectedL1Scope('aggregate');
+                                        if (hasChildren) {
+                                          setExpandedL1Parents((prev) => ({
+                                            ...prev,
+                                            [rec.recordId]: !prev[rec.recordId],
+                                          }));
+                                        }
+                                      }}
+                                    >
+                                      <div className="wb-l1-item-row">
+                                        <span className="wb-l1-item-title" title={title}>
+                                          {title}
+                                        </span>
+                                        {hasChildren ? (
+                                          isExpanded ? (
+                                            <IconChevronDown
+                                              size="extra-small"
+                                              className="wb-l1-item-arrow"
+                                            />
+                                          ) : (
+                                            <IconChevronRight
+                                              size="extra-small"
+                                              className="wb-l1-item-arrow"
+                                            />
+                                          )
+                                        ) : (
+                                          <IconChevronRight
+                                            size="extra-small"
+                                            className="wb-l1-item-arrow"
+                                          />
+                                        )}
+                                      </div>
+                                      <div className="wb-l1-item-sub" title={summary}>
+                                        {summary}
+                                      </div>
+                                    </div>
+
+                                    {hasChildren && isExpanded && (
+                                      <div className="wb-l1-children-branch">
+                                        {node.allRecords.map((subRec) => {
+                                          const subTitle =
+                                            formatCellValue(
+                                              subRec.fields?.[l1Cfg.titleFieldId],
+                                              l1FieldsMap.get(l1Cfg.titleFieldId)
+                                            ) || '未命名';
+                                          const subSummary = buildL1SummaryForRecords(
+                                            [subRec],
+                                            false
+                                          );
+                                          const isSubSel =
+                                            selectedL1Id === subRec.recordId &&
+                                            selectedL1Scope === 'single';
+                                          return (
+                                            <div
+                                              key={subRec.recordId}
+                                              className={`wb-l1-subitem ${isSubSel ? 'active' : ''}`}
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                setSelectedL1Id(subRec.recordId);
+                                                setSelectedL1Scope('single');
+                                              }}
+                                            >
+                                              <div className="wb-l1-subitem-title" title={subTitle}>
+                                                {subTitle}
+                                              </div>
+                                              <div className="wb-l1-subitem-sub" title={subSummary}>
+                                                {subSummary}
+                                              </div>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
                   )}
                 </div>
 
-                <div className="resource-status-group">
-                  {checkboxFid && (
-                    <label
-                      className={`detail-check-chip ${checkedVal ? 'checked' : ''}`}
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <Checkbox
-                        checked={checkedVal}
-                        disabled={!perm.canEdit}
-                        onChange={() => handleToggleCheckbox(levelIdx, rec)}
-                      />
-                      <span>{checkboxField?.name || '已完成'}</span>
-                    </label>
-                  )}
-                  {statusText && (
-                    <Tag size="small" color={pickSemiTagColor(statusText)}>
-                      {statusText}
-                    </Tag>
-                  )}
-                  {levelIdx === 3 && perm.canEdit && (
-                    <Popconfirm
-                      title="确认删除该条记录？"
-                      onConfirm={() => handleDeleteRecord(3, rec.recordId)}
-                    >
-                      <button
-                        type="button"
-                        className="detail-del-btn"
-                        title="删除记录"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <IconDelete size="small" />
-                      </button>
-                    </Popconfirm>
-                  )}
+                <div className="wb-l1-footer">
+                  共 {filteredL1Records.length} 条{l1Cfg.tableAlias}
                 </div>
+              </>
+            )}
+          </aside>
+
+          {/* 拖拽条 1 */}
+          {!l1Collapsed && (
+            <div
+              className="wb-splitter"
+              onMouseDown={(e) => startResize(e, 'l1')}
+              title="拖动调整左侧宽度"
+            />
+          )}
+
+          {/* ===== 第 2 栏：二级主看板（含可配置切片器） ===== */}
+          <main className="wb-panel wb-l2-panel">
+            {/* 看板顶部工具栏 + 切片胶囊 */}
+            <div className="wb-l2-hd">
+              <div className="wb-l2-hd-left">
+                <span className="wb-l2-title">{l2Cfg.tableAlias}</span>
+                {l2Cfg.enableAdd && permissions[1].canAdd && (
+                  <Button
+                    size="small"
+                    className="wb-primary-btn"
+                    icon={<IconPlus size="small" />}
+                    onClick={() => openAddModal(1)}
+                  >
+                    {l2Cfg.addButtonText || `新增${l2Cfg.tableAlias}`}
+                  </Button>
+                )}
+
+                {/* 可配置二级切片器（胶囊计数） */}
+                {activeSlicerField && (
+                  <div className="wb-slicer-bar">
+                    {l2SlicerFields.length > 1 && (
+                      <Select
+                        size="small"
+                        value={activeSlicerFieldIdx}
+                        onChange={(v) => {
+                          setActiveSlicerFieldIdx(Number(v) || 0);
+                          setL2SlicerVal('');
+                        }}
+                        className="wb-slicer-dim-select"
+                        optionList={l2SlicerFields.map((f, idx) => ({
+                          value: idx,
+                          label: f.name,
+                        }))}
+                      />
+                    )}
+                    <button
+                      type="button"
+                      className={`wb-slicer-pill ${l2SlicerVal === '' ? 'active' : ''}`}
+                      onClick={() => setL2SlicerVal('')}
+                    >
+                      <span>全部</span>
+                      <span className="wb-slicer-cnt">{l2BasePool.length}</span>
+                    </button>
+                    {l2SlicerOptions.map((opt) => (
+                      <button
+                        key={opt.label}
+                        type="button"
+                        className={`wb-slicer-pill ${l2SlicerVal === opt.label ? 'active' : ''}`}
+                        onClick={() =>
+                          setL2SlicerVal((prev) => (prev === opt.label ? '' : opt.label))
+                        }
+                      >
+                        <span>{opt.label}</span>
+                        <span className="wb-slicer-cnt">{opt.count}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
-              {visFields.length > 0 && (
-                <div
-                  className="detail-kv-grid"
-                  style={{ gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))` }}
+              <div className="wb-l2-hd-right">
+                <Popover content={columnManagerContent} trigger="click" position="bottomRight">
+                  <button type="button" className="wb-tool-btn">
+                    <IconList size="small" />
+                    <span>管理列</span>
+                  </button>
+                </Popover>
+                <button type="button" className="wb-tool-btn" onClick={handleExportL2Csv}>
+                  <IconDownload size="small" />
+                  <span>导出</span>
+                </button>
+              </div>
+            </div>
+
+            {/* 选中一级表时的上下文横条 */}
+            {selectedL1Record && (
+              <div className="wb-l2-context-bar">
+                <span className="wb-ctx-title">{selectedL1Title}</span>
+                <span className="wb-ctx-meta">{buildL1SummaryForRecords(activeL1Records, activeL1Records.length > 1)}</span>
+                <button
+                  type="button"
+                  className="wb-ctx-clear"
+                  onClick={() => setSelectedL1Id(null)}
                 >
-                  {visFields.map((df) => {
-                    const f = fMap.get(df.fieldId);
-                    const label = getFieldLabel(df, fMap);
-                    const rawVal = formatCellValue(rec.fields[df.fieldId], f);
-                    const isWide = rawVal.length > 24;
+                  查看全部
+                </button>
+              </div>
+            )}
+
+            {/* 拖拽子记录移出父级提示条 */}
+            {draggingL2Id && l2Hierarchy.childIdSet.has(draggingL2Id) && (
+              <div
+                className={`wb-unnest-dropzone ${dropTargetL2Id === '__ROOT__' ? 'active' : ''}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDropTargetL2Id('__ROOT__');
+                }}
+                onDragLeave={() => setDropTargetL2Id(null)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  handleDropL2AsChild(draggingL2Id, null);
+                }}
+              >
+                松开鼠标：移出父级，恢复为顶级记录
+              </div>
+            )}
+
+            {/* 高密度数据表（支持父子聚合展开与拖拽放到子记录） */}
+            <div className="wb-l2-table-wrap">
+              {pagedL2Nodes.length === 0 ? (
+                <div className="wb-empty-center">
+                  <Empty description={`暂无符合条件的${l2Cfg.tableAlias}`} />
+                </div>
+              ) : (
+                <table className="wb-table">
+                  <thead>
+                    <tr>
+                      {l2VisFields.map((df) => {
+                        const field = l2FieldsMap.get(df.fieldId);
+                        const isTitleCol = df.fieldId === l2Cfg.titleFieldId;
+                        const w =
+                          l2ColumnWidths[df.fieldId] || getDefaultColWidth(field, isTitleCol);
+                        return (
+                          <th key={df.fieldId} style={{ width: w, minWidth: w }}>
+                            <div className="wb-th-inner">
+                              <span className="wb-th-text">{getFieldLabel(df, l2FieldsMap)}</span>
+                              <span
+                                className="wb-col-resizer"
+                                onMouseDown={(e) => startResize(e, 'col', df.fieldId, w)}
+                              />
+                            </div>
+                          </th>
+                        );
+                      })}
+                      <th style={{ width: 68, minWidth: 68 }} className="wb-th-right">
+                        {l3Cfg.tableAlias.slice(0, 2)}/{l4Cfg.tableAlias.slice(0, 2)}
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {pagedL2Nodes.map((node) => {
+                      const canDragL2 = Boolean(l2Cfg.selfParentFieldId && permissions[1].canEdit);
+                      const hasKids = node.children.length > 0;
+                      const isExpanded = Boolean(expandedL2Parents[node.root.recordId]);
+
+                      const renderL2Row = (
+                        rec: SimpleRecord,
+                        isChildRow: boolean,
+                        aggregatePool: SimpleRecord[]
+                      ) => {
+                        const isSel =
+                          selectedL2Id === rec.recordId &&
+                          (isChildRow
+                            ? selectedL2Scope === 'single'
+                            : selectedL2Scope === 'aggregate');
+                        const mergedL3 = new Map<string, SimpleRecord>();
+                        for (const item of aggregatePool) {
+                          for (const r3 of l3ByL2Id.get(item.recordId) || []) {
+                            mergedL3.set(r3.recordId, r3);
+                          }
+                        }
+                        const childL3s = Array.from(mergedL3.values());
+                        const childL4Cnt = childL3s.reduce(
+                          (s, r3) => s + getL4RecordsForL3(r3).length,
+                          0
+                        );
+                        const isDropTarget =
+                          dropTargetL2Id === rec.recordId &&
+                          draggingL2Id !== null &&
+                          draggingL2Id !== rec.recordId;
+
+                        return (
+                          <tr
+                            key={`${isChildRow ? 'c_' : 'r_'}${rec.recordId}`}
+                            draggable={canDragL2}
+                            onDragStart={(e) => {
+                              if (!canDragL2) return;
+                              setDraggingL2Id(rec.recordId);
+                              e.dataTransfer.effectAllowed = 'move';
+                              e.dataTransfer.setData('text/plain', rec.recordId);
+                            }}
+                            onDragOver={(e) => {
+                              if (!canDragL2 || !draggingL2Id || draggingL2Id === rec.recordId) return;
+                              if (l2Hierarchy.descendantsMap.get(draggingL2Id)?.has(rec.recordId)) return;
+                              e.preventDefault();
+                              e.dataTransfer.dropEffect = 'move';
+                              if (dropTargetL2Id !== rec.recordId) {
+                                setDropTargetL2Id(rec.recordId);
+                              }
+                            }}
+                            onDragLeave={() => {
+                              if (dropTargetL2Id === rec.recordId) setDropTargetL2Id(null);
+                            }}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              if (!canDragL2 || !draggingL2Id) return;
+                              handleDropL2AsChild(draggingL2Id, rec.recordId);
+                            }}
+                            onDragEnd={() => {
+                              setDraggingL2Id(null);
+                              setDropTargetL2Id(null);
+                            }}
+                            className={`wb-tr ${isSel ? 'selected' : ''} ${
+                              isChildRow ? 'wb-tr-child' : ''
+                            } ${isDropTarget ? 'wb-tr-drop-target' : ''}`}
+                            onClick={() => {
+                              setSelectedL2Id(rec.recordId);
+                              setSelectedL2Scope(isChildRow ? 'single' : 'aggregate');
+                            }}
+                            onDoubleClick={() => {
+                              setSelectedL2Id(rec.recordId);
+                              setSelectedL2Scope(isChildRow ? 'single' : 'aggregate');
+                              setDetailModalOpen(true);
+                            }}
+                          >
+                            {l2VisFields.map((df, colIdx) => {
+                              const field = l2FieldsMap.get(df.fieldId);
+                              const raw = rec.fields?.[df.fieldId];
+                              const val = formatCellValue(raw, field);
+                              const isTitleCol = df.fieldId === l2Cfg.titleFieldId;
+                              const showTreeCtrl = isTitleCol || (colIdx === 0 && !l2VisFields.some((x) => x.fieldId === l2Cfg.titleFieldId));
+
+                              if (field?.type === FT.Checkbox) {
+                                return (
+                                  <td key={df.fieldId} onClick={(e) => e.stopPropagation()}>
+                                    <Checkbox
+                                      checked={Boolean(raw)}
+                                      disabled={!permissions[1].canEdit}
+                                      onChange={(e) =>
+                                        handleToggleCheckbox(
+                                          1,
+                                          rec,
+                                          field.id,
+                                          Boolean(e.target.checked)
+                                        )
+                                      }
+                                    />
+                                  </td>
+                                );
+                              }
+
+                              if (
+                                field &&
+                                (field.type === FT.SingleSelect || field.type === FT.MultiSelect) &&
+                                val
+                              ) {
+                                return (
+                                  <td key={df.fieldId}>
+                                    <Tag
+                                      size="small"
+                                      type="light"
+                                      color={pickSemiTagColor(val)}
+                                      className="wb-cell-tag"
+                                    >
+                                      {val}
+                                    </Tag>
+                                  </td>
+                                );
+                              }
+
+                              if (showTreeCtrl) {
+                                return (
+                                  <td
+                                    key={df.fieldId}
+                                    className={isTitleCol ? 'wb-td-title' : ''}
+                                    title={val}
+                                  >
+                                    <div className={`wb-l2-tree-cell ${isChildRow ? 'is-child' : ''}`}>
+                                      {canDragL2 && (
+                                        <span className="wb-drag-grip" title="拖动到其他行可设为子记录">
+                                          ⋮⋮
+                                        </span>
+                                      )}
+                                      {!isChildRow && hasKids ? (
+                                        <button
+                                          type="button"
+                                          className="wb-tree-toggle"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setExpandedL2Parents((prev) => ({
+                                              ...prev,
+                                              [rec.recordId]: !prev[rec.recordId],
+                                            }));
+                                          }}
+                                        >
+                                          {isExpanded ? (
+                                            <IconChevronDown size="extra-small" />
+                                          ) : (
+                                            <IconChevronRight size="extra-small" />
+                                          )}
+                                        </button>
+                                      ) : isChildRow ? (
+                                        <span className="wb-child-elbow">└</span>
+                                      ) : null}
+                                      <span className="wb-l2-title-text">
+                                        {val || <span className="wb-muted">-</span>}
+                                      </span>
+                                      {!isChildRow && hasKids && (
+                                        <span className="wb-sub-count-chip">
+                                          +{node.children.length}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </td>
+                                );
+                              }
+
+                              return (
+                                <td key={df.fieldId} title={val}>
+                                  {val || <span className="wb-muted">-</span>}
+                                </td>
+                              );
+                            })}
+                            <td className="wb-td-ratio">
+                              <span
+                                className={`wb-ratio-badge ${childL3s.length > 0 ? 'has-data' : ''}`}
+                                title={`${childL3s.length} 条${l3Cfg.tableAlias} / ${childL4Cnt} 条${l4Cfg.tableAlias}`}
+                              >
+                                {childL3s.length}/{childL4Cnt}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      };
+
+                      return (
+                        <React.Fragment key={node.root.recordId}>
+                          {renderL2Row(node.root, false, node.allRecords)}
+                          {hasKids &&
+                            isExpanded &&
+                            node.children.map((childRec) =>
+                              renderL2Row(childRec, true, [childRec])
+                            )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            {/* 看板底部分页条 */}
+            <div className="wb-l2-footer">
+              <div className="wb-pagination">
+                <span>
+                  {filteredL2Records.length === 0
+                    ? '0 / 0'
+                    : `${(l2Page - 1) * PAGE_SIZE + 1}–${Math.min(
+                        l2Page * PAGE_SIZE,
+                        filteredL2Records.length
+                      )} / ${filteredL2Records.length}`}
+                </span>
+                <button
+                  type="button"
+                  className="wb-page-btn"
+                  disabled={l2Page <= 1}
+                  onClick={() => setL2Page((p) => Math.max(1, p - 1))}
+                >
+                  <IconChevronLeft size="extra-small" />
+                </button>
+                <span className="wb-page-num">
+                  {l2Page} / {l2TotalPages}
+                </span>
+                <button
+                  type="button"
+                  className="wb-page-btn"
+                  disabled={l2Page >= l2TotalPages}
+                  onClick={() => setL2Page((p) => Math.min(l2TotalPages, p + 1))}
+                >
+                  <IconChevronRight size="extra-small" />
+                </button>
+              </div>
+              <span className="wb-footer-tip">{l2Cfg.selfParentFieldId ? "支持拖动行设为子记录 · 行双击查看关联资料" : "行双击可查看四级关联资料"}</span>
+            </div>
+          </main>
+
+          {/* 拖拽条 2 */}
+          <div
+            className="wb-splitter"
+            onMouseDown={(e) => startResize(e, 'right')}
+            title="拖动调整右侧宽度"
+          />
+
+          {/* ===== 第 3 栏：右侧三级卡片 + 内嵌四级列表（1→2→3→4 纵向降级嵌套） ===== */}
+          <section className="wb-panel wb-right-panel" style={{ width: rightPanelWidth }}>
+            <div className="wb-right-hd">
+              <div className="wb-right-hd-top">
+                <div>
+                  <div className="wb-right-title">{l3Cfg.tableAlias}</div>
+                  <div className="wb-right-sub" title={selectedL2Title}>
+                    {selectedL2Title
+                      ? activeL2Records.length > 1
+                        ? `${selectedL2Title}（含 ${activeL2Records.length - 1} 条子记录汇总）`
+                        : selectedL2Title
+                      : `请在中间选择一条${l2Cfg.tableAlias}`}
+                  </div>
+                </div>
+                {selectedL2Record && (
+                  <button
+                    type="button"
+                    className="wb-link-btn"
+                    onClick={() => setDetailModalOpen(true)}
+                  >
+                    关联资料 <IconChevronRight size="extra-small" />
+                  </button>
+                )}
+              </div>
+
+              {selectedL2Record && (
+                <div className="wb-right-hd-bar">
+                  <span className="wb-right-count">
+                    {filteredL3Records.length} 条{l3Cfg.tableAlias} · {totalL4ForSelectedL2} 条
+                    {l4Cfg.tableAlias}
+                  </span>
+                  {l3Cfg.enableAdd && permissions[2].canAdd && (
+                    <button
+                      type="button"
+                      className="wb-soft-add-btn"
+                      onClick={() => openAddModal(2)}
+                    >
+                      <IconPlus size="extra-small" />
+                      <span>添加{l3Cfg.tableAlias}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="wb-right-body">
+              {!selectedL2Record ? (
+                <div className="wb-empty-center">
+                  <Empty description={`请在中间选择一条${l2Cfg.tableAlias}`} />
+                </div>
+              ) : filteredL3Records.length === 0 ? (
+                <div className="wb-empty-center">
+                  <Empty description={`暂无${l3Cfg.tableAlias}记录`} />
+                  {l3Cfg.enableAdd && permissions[2].canAdd && (
+                    <Button
+                      size="small"
+                      className="wb-primary-btn"
+                      icon={<IconPlus size="small" />}
+                      onClick={() => openAddModal(2)}
+                    >
+                      {l3Cfg.addButtonText || `新增${l3Cfg.tableAlias}`}
+                    </Button>
+                  )}
+                </div>
+              ) : (
+                <div className="wb-l3-cards">
+                  {filteredL3Records.map((r3) => {
+                    const r3Title =
+                      formatCellValue(
+                        r3.fields?.[l3Cfg.titleFieldId],
+                        l3FieldsMap.get(l3Cfg.titleFieldId)
+                      ) || '未命名';
+                    const r3Status = l3Cfg.statusFieldId
+                      ? formatCellValue(
+                          r3.fields?.[l3Cfg.statusFieldId],
+                          l3FieldsMap.get(l3Cfg.statusFieldId)
+                        )
+                      : '';
+                    const childL4s = getL4RecordsForL3(r3);
+                    const isL4Folded = Boolean(collapsedL3Cards[r3.recordId]);
+                    const isL3Sel = selectedL3Id === r3.recordId;
+
+                    // 分离普通紧凑字段与备注类长文本字段
+                    const regularL3Fields: FieldDisplayConfig[] = [];
+                    const noteL3Fields: FieldDisplayConfig[] = [];
+                    for (const df of l3VisFields) {
+                      if (
+                        df.fieldId === l3Cfg.titleFieldId ||
+                        df.fieldId === l3Cfg.statusFieldId ||
+                        df.fieldId === l3Cfg.checkboxFieldId
+                      ) {
+                        continue;
+                      }
+                      const fname = getFieldLabel(df, l3FieldsMap);
+                      if (/备注|说明|复盘|详情|记录/.test(fname)) {
+                        noteL3Fields.push(df);
+                      } else {
+                        regularL3Fields.push(df);
+                      }
+                    }
+
+                    const gridCols = l3Cfg.cardGridColumns || 4;
+
                     return (
                       <div
-                        key={df.fieldId}
-                        className={`detail-kv-item ${isWide ? 'wide' : ''}`}
+                        key={r3.recordId}
+                        className={`wb-l3-card ${isL3Sel ? 'active' : ''}`}
+                        onClick={() => setSelectedL3Id(r3.recordId)}
                       >
-                        <div className="metric-label" title={label}>
-                          {label}
+                        {/* 三级卡片头部 */}
+                        <div className="wb-l3-card-hd">
+                          <div className="wb-l3-card-title-wrap">
+                            <span className="wb-l3-card-title">{r3Title}</span>
+                          </div>
+                          <div
+                            className="wb-l3-card-badges"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {l3Cfg.checkboxFieldId && (
+                              <label className="wb-inline-check">
+                                <Checkbox
+                                  checked={Boolean(r3.fields?.[l3Cfg.checkboxFieldId])}
+                                  disabled={!permissions[2].canEdit}
+                                  onChange={(e) =>
+                                    handleToggleCheckbox(
+                                      2,
+                                      r3,
+                                      l3Cfg.checkboxFieldId!,
+                                      Boolean(e.target.checked)
+                                    )
+                                  }
+                                />
+                                <span>
+                                  {l3FieldsMap.get(l3Cfg.checkboxFieldId)?.name || '完成'}
+                                </span>
+                              </label>
+                            )}
+                            {r3Status && (
+                              <Tag
+                                size="small"
+                                type="light"
+                                color={pickSemiTagColor(r3Status)}
+                              >
+                                {r3Status}
+                              </Tag>
+                            )}
+                            {l3Cfg.enableEdit && permissions[2].canEdit && (
+                              <button
+                                type="button"
+                                className="wb-mini-icon-btn"
+                                title="编辑"
+                                onClick={() => openEditModal(2, r3)}
+                              >
+                                <IconEdit size="extra-small" />
+                              </button>
+                            )}
+                            {permissions[2].canEdit && (
+                              <Popconfirm
+                                title={`确认删除这条${l3Cfg.tableAlias}？`}
+                                onConfirm={() => handleDeleteRecord(2, r3)}
+                              >
+                                <button
+                                  type="button"
+                                  className="wb-mini-icon-btn danger"
+                                  title="删除"
+                                >
+                                  <IconDelete size="extra-small" />
+                                </button>
+                              </Popconfirm>
+                            )}
+                          </div>
                         </div>
+
+                        {/* 三级紧凑网格字段 */}
+                        {regularL3Fields.length > 0 && (
+                          <div
+                            className="wb-l3-grid"
+                            style={{ gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))` }}
+                          >
+                            {regularL3Fields.map((df) => {
+                              const val = formatCellValue(
+                                r3.fields?.[df.fieldId],
+                                l3FieldsMap.get(df.fieldId)
+                              );
+                              return (
+                                <div key={df.fieldId} className="wb-l3-kv">
+                                  <div className="wb-l3-k">{getFieldLabel(df, l3FieldsMap)}</div>
+                                  <div className="wb-l3-v" title={val}>
+                                    {val || <span className="wb-muted">-</span>}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {/* 三级备注灰条 */}
+                        {noteL3Fields.map((df) => {
+                          const val = formatCellValue(
+                            r3.fields?.[df.fieldId],
+                            l3FieldsMap.get(df.fieldId)
+                          );
+                          if (!val) return null;
+                          return (
+                            <div key={df.fieldId} className="wb-l3-note">
+                              <span className="wb-l3-note-k">
+                                {getFieldLabel(df, l3FieldsMap)}：
+                              </span>
+                              <span>{val}</span>
+                            </div>
+                          );
+                        })}
+
+                        {/* ===== 内嵌四级表区域（就在三级卡片内部！） ===== */}
                         <div
-                          className={`metric-val ${!rawVal ? 'is-empty' : ''}`}
-                          title={rawVal}
+                          className="wb-l4-nested"
+                          onClick={(e) => e.stopPropagation()}
                         >
-                          {rawVal || '—'}
+                          <div className="wb-l4-nested-hd">
+                            <button
+                              type="button"
+                              className="wb-l4-toggle"
+                              onClick={() =>
+                                setCollapsedL3Cards((prev) => ({
+                                  ...prev,
+                                  [r3.recordId]: !prev[r3.recordId],
+                                }))
+                              }
+                            >
+                              {isL4Folded ? (
+                                <IconChevronRight size="extra-small" />
+                              ) : (
+                                <IconChevronDown size="extra-small" />
+                              )}
+                              <span>
+                                {l4Cfg.tableAlias} · {childL4s.length}
+                              </span>
+                            </button>
+
+                            {l4Cfg.enableAdd && permissions[3].canAdd && (
+                              <button
+                                type="button"
+                                className="wb-l4-add-link"
+                                onClick={() => openAddModal(3, r3.recordId)}
+                              >
+                                + 添加{l4Cfg.tableAlias}
+                              </button>
+                            )}
+                          </div>
+
+                          {!isL4Folded && (
+                            <div className="wb-l4-list">
+                              {childL4s.length === 0 ? (
+                                <div className="wb-l4-empty">
+                                  暂无{l4Cfg.tableAlias}
+                                </div>
+                              ) : (
+                                childL4s.map((r4) => {
+                                  const r4Title =
+                                    formatCellValue(
+                                      r4.fields?.[l4Cfg.titleFieldId],
+                                      l4FieldsMap.get(l4Cfg.titleFieldId)
+                                    ) || '未命名';
+                                  const r4Regular: FieldDisplayConfig[] = [];
+                                  const r4Notes: FieldDisplayConfig[] = [];
+                                  for (const df of l4VisFields) {
+                                    if (df.fieldId === l4Cfg.titleFieldId) continue;
+                                    const lbl = getFieldLabel(df, l4FieldsMap);
+                                    if (/效果|备注|说明|详情|内容/.test(lbl)) {
+                                      r4Notes.push(df);
+                                    } else {
+                                      r4Regular.push(df);
+                                    }
+                                  }
+
+                                  return (
+                                    <div key={r4.recordId} className="wb-l4-item">
+                                      <div className="wb-l4-item-top">
+                                        <div className="wb-l4-item-meta">
+                                          <span className="wb-l4-item-title">{r4Title}</span>
+                                          {r4Regular.slice(0, 3).map((df) => {
+                                            const v = formatCellValue(
+                                              r4.fields?.[df.fieldId],
+                                              l4FieldsMap.get(df.fieldId)
+                                            );
+                                            if (!v) return null;
+                                            return (
+                                              <span
+                                                key={df.fieldId}
+                                                className="wb-l4-chip"
+                                                title={getFieldLabel(df, l4FieldsMap)}
+                                              >
+                                                {v}
+                                              </span>
+                                            );
+                                          })}
+                                        </div>
+                                        <div className="wb-l4-item-ops">
+                                          {l4Cfg.enableEdit && permissions[3].canEdit && (
+                                            <button
+                                              type="button"
+                                              className="wb-mini-icon-btn"
+                                              title="编辑"
+                                              onClick={() => openEditModal(3, r4)}
+                                            >
+                                              <IconEdit size="extra-small" />
+                                            </button>
+                                          )}
+                                          {permissions[3].canEdit && (
+                                            <Popconfirm
+                                              title={`确认删除这条${l4Cfg.tableAlias}？`}
+                                              onConfirm={() => handleDeleteRecord(3, r4)}
+                                            >
+                                              <button
+                                                type="button"
+                                                className="wb-mini-icon-btn danger"
+                                                title="删除"
+                                              >
+                                                <IconDelete size="extra-small" />
+                                              </button>
+                                            </Popconfirm>
+                                          )}
+                                        </div>
+                                      </div>
+
+                                      {r4Notes.map((df) => {
+                                        const v = formatCellValue(
+                                          r4.fields?.[df.fieldId],
+                                          l4FieldsMap.get(df.fieldId)
+                                        );
+                                        if (!v) return null;
+                                        return (
+                                          <div key={df.fieldId} className="wb-l4-item-note">
+                                            {v}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  );
+                                })
+                              )}
+                            </div>
+                          )}
                         </div>
                       </div>
                     );
@@ -1078,541 +2310,12 @@ export function App() {
                 </div>
               )}
             </div>
-          );
-        })}
-      </div>
-    );
-  };
-
-  const modalParentTitle =
-    modalState?.mode === 'add'
-      ? modalState.level === 1 && selectedL1Record
-        ? getRecordTitle(0, selectedL1Record)
-        : modalState.level === 2 && selectedL2Record
-          ? getRecordTitle(1, selectedL2Record)
-          : modalState.level === 3 && selectedL3Record
-            ? getRecordTitle(2, selectedL3Record)
-            : undefined
-      : undefined;
-
-  const modalParentAlias =
-    modalState && modalState.level > 0
-      ? config.levels[modalState.level - 1].tableAlias
-      : undefined;
-
-  const workbenchContent = (
-    <div className={`feishu-app-shell ${isResizing ? 'is-resizing' : ''}`}>
-      <div className="workbench-4" ref={workbenchRef}>
-        {/* ================= 一级表（最左导航） ================= */}
-        <section
-          className={`feishu-panel l1-panel ${l1Collapsed ? 'collapsed' : ''}`}
-          style={l1Collapsed ? undefined : { flex: `0 0 ${l1Width}px` }}
-        >
-          {l1Collapsed ? (
-            <div className="l1-collapsed-bar">
-              <Button
-                size="small"
-                theme="borderless"
-                icon={<IconChevronRight />}
-                onClick={() => setL1Collapsed(false)}
-              />
-              <span className="vertical-label">{lvl1.tableAlias || '一级表'}</span>
-            </div>
-          ) : (
-            <>
-              <div className="feishu-panel-header">
-                <div className="panel-title-group">
-                  <Typography.Title heading={6} style={{ margin: 0 }}>
-                    {lvl1.tableAlias || '一级表'}
-                  </Typography.Title>
-                  <span className="detail-count-pill">{l1Records.length}</span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                  {lvl1.enableAdd !== false && permissions[0].canAdd && (
-                    <Tooltip content={lvl1.addButtonText || `新增${lvl1.tableAlias}`}>
-                      <Button
-                        size="small"
-                        theme="borderless"
-                        icon={<IconPlus size="small" />}
-                        onClick={() => setModalState({ mode: 'add', level: 0 })}
-                      />
-                    </Tooltip>
-                  )}
-                  <Tooltip content="收起左侧栏">
-                    <Button
-                      size="small"
-                      theme="borderless"
-                      type="tertiary"
-                      icon={<IconChevronLeft size="small" />}
-                      onClick={() => setL1Collapsed(true)}
-                    />
-                  </Tooltip>
-                </div>
-              </div>
-
-              <div className="l1-search-bar">
-                <Input
-                  size="small"
-                  prefix={<IconSearch />}
-                  showClear
-                  placeholder={`搜索${lvl1.tableAlias || '一级表'}...`}
-                  value={l1Search}
-                  onChange={setL1Search}
-                />
-              </div>
-
-              <div className="l1-list">
-                {!permissions[0].readable ? (
-                  <div className="feishu-center-box">
-                    <Empty title={`无权查看${lvl1.tableAlias}`} />
-                  </div>
-                ) : (
-                  <>
-                    <div
-                      className={`l1-item l1-all-item ${selectedL1Id === null ? 'active' : ''}`}
-                      onClick={() => {
-                        setSelectedL1Id(null);
-                        setL2Page(1);
-                        setL2FilterVal('');
-                      }}
-                    >
-                      <div className="l1-item-top">
-                        <span className="l1-item-title">全部{lvl1.tableAlias}</span>
-                        <span className="detail-count-pill">{l2RecordsAll.length}</span>
-                      </div>
-                      <div className="l1-item-meta">
-                        共 {l1Records.length} 个{lvl1.tableAlias}
-                      </div>
-                    </div>
-
-                    {l1Grouped.map((grp) => (
-                      <div key={grp.groupName || '__flat__'} className="l1-group">
-                        {grp.groupName && (
-                          <div className="l1-group-header">
-                            <span>{grp.groupName}</span>
-                            <span className="l1-group-count">{grp.items.length}</span>
-                          </div>
-                        )}
-                        {grp.items.map((rec) => {
-                          const active = selectedL1Id === rec.recordId;
-                          const childCount = l2CountByL1Id.get(rec.recordId) || 0;
-                          return (
-                            <div
-                              key={rec.recordId}
-                              className={`l1-item ${active ? 'active' : ''}`}
-                              onClick={() => {
-                                setSelectedL1Id(rec.recordId);
-                                setL2Page(1);
-                                setL2FilterVal('');
-                              }}
-                            >
-                              <div className="l1-item-top">
-                                <span className="l1-item-title" title={getRecordTitle(0, rec)}>
-                                  {getRecordTitle(0, rec)}
-                                </span>
-                                <span className="detail-count-pill">{childCount}</span>
-                              </div>
-                              {l1VisibleFields.length > 0 && (
-                                <div className="l1-item-meta">
-                                  {l1VisibleFields.map((df) => {
-                                    const val = formatCellValue(
-                                      rec.fields[df.fieldId],
-                                      levelFieldMaps[0].get(df.fieldId)
-                                    );
-                                    if (!val) return null;
-                                    return (
-                                      <span key={df.fieldId} className="l1-meta-chip">
-                                        {val}
-                                      </span>
-                                    );
-                                  })}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    ))}
-                  </>
-                )}
-              </div>
-            </>
-          )}
-        </section>
-
-        {!l1Collapsed && (
-          <div
-            className="split-resizer"
-            title="拖动调整一级栏宽度"
-            onMouseDown={startL1Resize}
-          >
-            <span className="split-resizer-grip" />
-          </div>
-        )}
-
-        {/* ================= 二级表（中间主列表） ================= */}
-        <section className="feishu-panel l2-panel">
-          <div className="feishu-panel-header">
-            <div className="panel-title-group">
-              <Typography.Title heading={6} style={{ margin: 0 }}>
-                {lvl2.tableAlias || '二级表'}
-              </Typography.Title>
-              <span className="detail-count-pill">{l2Filtered.length} 条</span>
-              {selectedL1Record && (
-                <Tag size="small" color="blue" closable onClose={() => setSelectedL1Id(null)}>
-                  {getRecordTitle(0, selectedL1Record)}
-                </Tag>
-              )}
-            </div>
-            {lvl2.enableAdd !== false && permissions[1].canAdd && (
-              <Button
-                size="small"
-                theme="solid"
-                type="primary"
-                icon={<IconPlus />}
-                onClick={() => setModalState({ mode: 'add', level: 1 })}
-              >
-                {lvl2.addButtonText || `新增${lvl2.tableAlias}`}
-              </Button>
-            )}
-          </div>
-
-          {/* 顶部横向筛选栏（无导出、无刷新、无表配置） */}
-          <div className="l2-filter-bar">
-            <Input
-              size="small"
-              prefix={<IconSearch />}
-              showClear
-              style={{ width: 190 }}
-              placeholder={`搜索${lvl2.tableAlias || '记录'}...`}
-              value={l2Search}
-              onChange={(v) => {
-                setL2Search(v);
-                setL2Page(1);
-              }}
-            />
-            {lvl2.groupOrFilterFieldId && (
-              <Select
-                size="small"
-                filter
-                showClear
-                style={{ minWidth: 130, maxWidth: 185 }}
-                placeholder={`${l2FilterFieldLabel}：全部`}
-                value={l2FilterVal || undefined}
-                onChange={(v) => {
-                  setL2FilterVal(v ? String(v) : '');
-                  setL2Page(1);
-                }}
-                optionList={l2FilterOptions.map((o) => ({
-                  value: o.label,
-                  label: `${l2FilterFieldLabel}：${o.label} (${o.count})`,
-                }))}
-              />
-            )}
-            {(l2Search || l2FilterVal) && (
-              <Button
-                size="small"
-                theme="borderless"
-                type="tertiary"
-                onClick={() => {
-                  setL2Search('');
-                  setL2FilterVal('');
-                }}
-              >
-                重置
-              </Button>
-            )}
-          </div>
-
-          <div className="table-scroll">
-            {!permissions[1].readable ? (
-              <div className="feishu-center-box" style={{ minHeight: 200 }}>
-                <Empty
-                  title={`无权查看${lvl2.tableAlias}`}
-                  description={permissions[1].error}
-                />
-              </div>
-            ) : (
-              <table
-                className="data-table"
-                style={{ width: Math.max(l2ResolvedWidths.total, 100), minWidth: '100%' }}
-              >
-                <colgroup>
-                  {l2VisibleCols.map((col) => (
-                    <col
-                      key={col.fieldId}
-                      style={{ width: l2ResolvedWidths.map[col.fieldId] }}
-                    />
-                  ))}
-                  {canEditLevel(1) && <col style={{ width: 52 }} />}
-                </colgroup>
-                <thead>
-                  <tr>
-                    {l2VisibleCols.map((col) => {
-                      const f = levelFieldMaps[1].get(col.fieldId);
-                      const isNum = f?.type === FT.Number;
-                      const label = getFieldLabel(col, levelFieldMaps[1]);
-                      return (
-                        <th key={col.fieldId} className={isNum ? 'num' : ''} title={label}>
-                          <div className="th-inner ellipsis">{label}</div>
-                          <span
-                            className="col-resize-handle"
-                            title="拖动调整列宽，双击恢复默认"
-                            onMouseDown={(e) =>
-                              startL2ColResize(e, col.fieldId, l2ResolvedWidths.map[col.fieldId])
-                            }
-                            onDoubleClick={() => resetL2ColWidth(col.fieldId)}
-                          />
-                        </th>
-                      );
-                    })}
-                    {canEditLevel(1) && (
-                      <th style={{ textAlign: 'center' }}>
-                        <div className="th-inner">操作</div>
-                      </th>
-                    )}
-                  </tr>
-                </thead>
-                <tbody>
-                  {l2PageItems.length === 0 ? (
-                    <tr>
-                      <td
-                        colSpan={l2VisibleCols.length + (canEditLevel(1) ? 1 : 0)}
-                        className="table-empty"
-                      >
-                        暂无符合条件的{lvl2.tableAlias}
-                      </td>
-                    </tr>
-                  ) : (
-                    l2PageItems.map((rec) => {
-                      const active = selectedL2Id === rec.recordId;
-                      return (
-                        <tr
-                          key={rec.recordId}
-                          className={active ? 'row-active' : ''}
-                          onClick={() => setSelectedL2Id(rec.recordId)}
-                        >
-                          {l2VisibleCols.map((col) => {
-                            const f = levelFieldMaps[1].get(col.fieldId);
-                            const val = formatCellValue(rec.fields[col.fieldId], f);
-                            const isNum = f?.type === FT.Number;
-                            const isSelect = f?.type === FT.SingleSelect;
-                            const isTitle = col.fieldId === lvl2.titleFieldId;
-                            return (
-                              <td
-                                key={col.fieldId}
-                                className={
-                                  isNum ? 'num' : isTitle ? 'ellipsis title-cell' : 'ellipsis'
-                                }
-                                title={val}
-                              >
-                                {isSelect && val ? (
-                                  <Tag size="small" color={pickSemiTagColor(val)}>
-                                    {val}
-                                  </Tag>
-                                ) : (
-                                  val || <span className="muted">—</span>
-                                )}
-                              </td>
-                            );
-                          })}
-                          {canEditLevel(1) && (
-                            <td style={{ textAlign: 'center' }}>
-                              <Tooltip content="编辑">
-                                <button
-                                  type="button"
-                                  className="detail-edit-btn"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setModalState({ mode: 'edit', level: 1, record: rec });
-                                  }}
-                                >
-                                  <IconEdit size="small" />
-                                </button>
-                              </Tooltip>
-                            </td>
-                          )}
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            )}
-          </div>
-
-          {l2TotalPages > 1 && (
-            <div className="pagination">
-              <Typography.Text type="tertiary" size="small">
-                第 {safeL2Page} / {l2TotalPages} 页（共 {l2Filtered.length} 条）
-              </Typography.Text>
-              <div className="page-btns">
-                <Button
-                  size="small"
-                  disabled={safeL2Page <= 1}
-                  onClick={() => setL2Page((p) => Math.max(1, p - 1))}
-                >
-                  上一页
-                </Button>
-                <Button
-                  size="small"
-                  disabled={safeL2Page >= l2TotalPages}
-                  onClick={() => setL2Page((p) => Math.min(l2TotalPages, p + 1))}
-                >
-                  下一页
-                </Button>
-              </div>
-            </div>
-          )}
-        </section>
-
-        {/* 左右分栏分隔条 */}
-        <div
-          className="split-resizer"
-          title="左右拖动调整右侧面板宽度"
-          onMouseDown={startRightResize}
-        >
-          <span className="split-resizer-grip" />
-        </div>
-
-        {/* ================= 右侧上下联动：三级表（上） + 四级表（下） ================= */}
-        <div
-          className="right-stack"
-          ref={rightStackRef}
-          style={{ flex: `0 0 ${rightPanelWidth}px` }}
-        >
-          {/* 三级表（右上） */}
-          <section
-            className="feishu-panel l3-panel"
-            style={{ flex: `0 0 ${l3HeightPercent}%` }}
-          >
-            <div className="feishu-panel-header">
-              <div className="panel-title-group">
-                <Typography.Title heading={6} style={{ margin: 0 }}>
-                  {lvl3.tableAlias || '三级表'}
-                </Typography.Title>
-                <span className="detail-count-pill">{l3Linked.length} 条</span>
-              </div>
-              {lvl3.enableAdd !== false && permissions[2].canAdd && (
-                <Button
-                  size="small"
-                  theme="solid"
-                  type="primary"
-                  icon={<IconPlus />}
-                  disabled={!selectedL2Record}
-                  onClick={() => setModalState({ mode: 'add', level: 2 })}
-                >
-                  {lvl3.addButtonText || `新增${lvl3.tableAlias}`}
-                </Button>
-              )}
-            </div>
-
-            {selectedL2Record && (
-              <div className="selected-context-bar">
-                <Typography.Text type="tertiary" size="small">
-                  当前{lvl2.tableAlias}：
-                </Typography.Text>
-                <Typography.Text strong size="small">
-                  {getRecordTitle(1, selectedL2Record)}
-                </Typography.Text>
-              </div>
-            )}
-
-            <div className="detail-body">
-              {selectedL2Record ? (
-                renderCardList(2, l3Linked, selectedL3Id, (id) => setSelectedL3Id(id))
-              ) : (
-                <div className="feishu-center-box" style={{ minHeight: 110 }}>
-                  <Typography.Text type="tertiary">
-                    请在中间选择一条{lvl2.tableAlias}
-                  </Typography.Text>
-                </div>
-              )}
-            </div>
-          </section>
-
-          {/* 上下分栏分隔条 */}
-          <div
-            className="split-resizer-h"
-            title="上下拖动调整三级/四级高度比例"
-            onMouseDown={startL3VerticalResize}
-          >
-            <span className="split-resizer-grip-h" />
-          </div>
-
-          {/* 四级表（右下） */}
-          <section className="feishu-panel l4-panel">
-            <div className="feishu-panel-header">
-              <div className="panel-title-group">
-                <Typography.Title heading={6} style={{ margin: 0 }}>
-                  {lvl4.tableAlias || '四级表'}
-                </Typography.Title>
-                <span className="detail-count-pill">{l4Linked.length} 条</span>
-              </div>
-              {lvl4.enableAdd !== false && permissions[3].canAdd && (
-                <Button
-                  size="small"
-                  theme="solid"
-                  type="primary"
-                  icon={<IconPlus />}
-                  disabled={!selectedL3Record}
-                  onClick={() => setModalState({ mode: 'add', level: 3 })}
-                >
-                  {lvl4.addButtonText || `新增${lvl4.tableAlias}`}
-                </Button>
-              )}
-            </div>
-
-            {selectedL3Record && (
-              <div className="selected-context-bar">
-                <Typography.Text type="tertiary" size="small">
-                  当前{lvl3.tableAlias}：
-                </Typography.Text>
-                <Typography.Text strong size="small">
-                  {getRecordTitle(2, selectedL3Record)}
-                </Typography.Text>
-              </div>
-            )}
-
-            <div className="detail-body">
-              {selectedL3Record ? (
-                renderCardList(3, l4Linked, null)
-              ) : (
-                <div className="feishu-center-box" style={{ minHeight: 110 }}>
-                  <Typography.Text type="tertiary">
-                    请在上方选择一条{lvl3.tableAlias}
-                  </Typography.Text>
-                </div>
-              )}
-            </div>
           </section>
         </div>
       </div>
 
-      {/* 新增 / 二次编辑通用弹窗 */}
-      {modalState && (
-        <AddRecordModal
-          open={Boolean(modalState)}
-          mode={modalState.mode}
-          table={levelTables[modalState.level]}
-          levelCfg={config.levels[modalState.level]}
-          initialRecord={modalState.record}
-          parentTitle={modalParentTitle}
-          parentAlias={modalParentAlias}
-          users={users}
-          submitting={submittingRecord}
-          onClose={() => setModalState(null)}
-          onSubmit={handleSubmitModal}
-        />
-      )}
-    </div>
-  );
-
-  // Feishu App Plugin Create / Config state: Left live preview + 340px right config panel
-  if (isAppConfigMode) {
-    return (
-      <div className="config-widget-dialog-container">
-        <div className="config-widget-dialog-preview">{workbenchContent}</div>
+      {/* ===== 配置模式右侧边栏 ===== */}
+      {isAppConfigMode && (
         <ConfigSidebar
           config={config}
           bases={bases}
@@ -1622,17 +2325,50 @@ export function App() {
           onChangeBase={handleChangeBase}
           onChangeConfig={handleConfigChange}
           onAutoDetect={() => {
-            const auto = detectFourTableConfig(config.baseToken, tables);
-            handleConfigChange(auto);
-            Toast.info('已重新自动识别四表关联');
+            const next = detectFourTableConfig(config.baseToken, tables);
+            handleConfigChange(next);
+            Toast.success('已重新自动识别四表关联');
           }}
           onSave={handleSaveConfig}
         />
-      </div>
-    );
-  }
+      )}
 
-  return workbenchContent;
+      {/* ===== 新增 / 编辑记录弹窗 ===== */}
+      {modalState && (
+        <AddRecordModal
+          open={Boolean(modalState)}
+          mode={modalState.mode}
+          table={tablesByLevel[modalState.level]}
+          levelCfg={config.levels[modalState.level]}
+          initialRecord={modalState.record}
+          parentTitle={modalParentContext.title}
+          parentAlias={modalParentContext.alias}
+          users={users}
+          submitting={submittingRecord}
+          onClose={() => setModalState(null)}
+          onSubmit={handleSubmitModal}
+        />
+      )}
+
+      {/* ===== 1 → 2 → 3 → 4 全景关联资料弹窗 ===== */}
+      <DetailModal
+        open={detailModalOpen}
+        config={config}
+        tablesByLevel={tablesByLevel}
+        fieldsMapByLevel={fieldsMapByLevel}
+        visibleFieldsByLevel={visibleFieldsByLevel}
+        permissions={permissions}
+        l1Record={parentL1OfSelectedL2}
+        l2Record={selectedL2Record}
+        l3Records={filteredL3Records}
+        getL4RecordsForL3={getL4RecordsForL3}
+        onClose={() => setDetailModalOpen(false)}
+        onAddRecord={(lvl, p3Id) => openAddModal(lvl, p3Id)}
+        onEditRecord={(lvl, rec) => openEditModal(lvl, rec)}
+        onDeleteRecord={(lvl, rec) => handleDeleteRecord(lvl, rec)}
+      />
+    </div>
+  );
 }
 
 export default App;

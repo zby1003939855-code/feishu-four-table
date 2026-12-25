@@ -192,7 +192,7 @@ export const ConfigSidebar: React.FC<ConfigSidebarProps> = ({
               四表联动聚合配置
             </Typography.Title>
             <Tag size="small" color="blue">
-              v2.0.0
+              v3.1.0
             </Tag>
           </div>
           <Button
@@ -205,20 +205,27 @@ export const ConfigSidebar: React.FC<ConfigSidebarProps> = ({
           </Button>
         </div>
 
-        {/* 多维表格数据源 */}
-        {bases.length > 0 && (
-          <div className="semi-field-row" style={{ marginBottom: 10 }}>
-            <div className="semi-field-label">多维表格</div>
+        {/* 多维表格数据源（先选多维表格，再选其内部 1–4 级子表） */}
+        <div className="semi-base-box">
+          <div className="semi-field-label" style={{ marginBottom: 4, fontWeight: 600 }}>
+            多维表格（数据源）
+          </div>
+          {bases.length > 0 ? (
             <Select
               filter
               size="small"
               style={{ width: '100%' }}
+              placeholder="请先选择多维表格"
               value={config.baseToken || undefined}
               onChange={(v) => onChangeBase(String(v || ''))}
               optionList={bases.map((b) => ({ value: b.token, label: b.name }))}
             />
-          </div>
-        )}
+          ) : (
+            <div className="semi-base-readonly">
+              当前多维表格（共 {tables.length} 张数据表）
+            </div>
+          )}
+        </div>
 
         {/* 四级层级切换 */}
         <div className="level-tabs">
@@ -356,7 +363,7 @@ export const ConfigSidebar: React.FC<ConfigSidebarProps> = ({
                       {activeLevel === 0
                         ? '左侧分组字段'
                         : activeLevel === 1
-                          ? '顶部筛选字段'
+                          ? '主切片字段（看板）'
                           : '卡片状态标签'}
                     </div>
                     <Select
@@ -376,6 +383,97 @@ export const ConfigSidebar: React.FC<ConfigSidebarProps> = ({
                       optionList={currentTable.fields.map((f) => ({ value: f.id, label: f.name }))}
                     />
                   </div>
+                </div>
+              )}
+
+              {activeLevel <= 1 && currentTable && (
+                <div className="semi-field-row">
+                  <div className="semi-field-label">
+                    父子记录字段（聚合展开{activeLevel === 1 ? ' · 支持拖拽成子记录' : ''}）
+                  </div>
+                  <Select
+                    filter
+                    size="small"
+                    showClear
+                    style={{ width: '100%' }}
+                    placeholder="不启用（选「父记录」自关联或同值字段）"
+                    value={levelCfg.selfParentFieldId || undefined}
+                    onChange={(v) => updateLevel({ selfParentFieldId: String(v || '') })}
+                    optionList={[
+                      ...currentTable.fields
+                        .filter((f) => isLinkField(f) && getLinkTargetTableId(f) === currentTable.id)
+                        .map((f) => ({ value: f.id, label: `${f.name}（表内父子关联 · 推荐）` })),
+                      ...currentTable.fields
+                        .filter((f) => !(isLinkField(f) && getLinkTargetTableId(f) === currentTable.id) && !isLinkField(f))
+                        .map((f) => ({ value: f.id, label: `${f.name}（同值聚合）` })),
+                    ]}
+                  />
+                </div>
+              )}
+
+              {activeLevel === 1 && currentTable && (
+                <div className="semi-field-row">
+                  <div className="semi-field-label">
+                    看板切片字段（可多选，在二级看板顶部生成胶囊切片器）
+                  </div>
+                  <Select
+                    filter
+                    multiple
+                    size="small"
+                    showClear
+                    maxTagCount={3}
+                    style={{ width: '100%' }}
+                    placeholder="默认使用上方「主切片字段」"
+                    value={
+                      levelCfg.slicerFieldIds && levelCfg.slicerFieldIds.length > 0
+                        ? levelCfg.slicerFieldIds
+                        : levelCfg.groupOrFilterFieldId
+                          ? [levelCfg.groupOrFilterFieldId]
+                          : []
+                    }
+                    onChange={(vals) => {
+                      const arr = Array.isArray(vals) ? vals.map(String) : [];
+                      updateLevel({
+                        slicerFieldIds: arr,
+                        groupOrFilterFieldId: arr[0] || '',
+                      });
+                    }}
+                    optionList={currentTable.fields.map((f) => ({ value: f.id, label: f.name }))}
+                  />
+                </div>
+              )}
+
+              {activeLevel <= 1 && currentTable && (
+                <div className="semi-field-row">
+                  <div className="semi-field-label">
+                    顶部全局筛选条字段（从本表加入顶部下拉筛选项）
+                  </div>
+                  <Select
+                    filter
+                    multiple
+                    size="small"
+                    showClear
+                    maxTagCount={3}
+                    style={{ width: '100%' }}
+                    placeholder="留空则自动推荐常用单选/人员字段"
+                    value={(config.topFilterFields || [])
+                      .filter((tf) => tf.level === activeLevel)
+                      .map((tf) => tf.fieldId)}
+                    onChange={(vals) => {
+                      const arr = Array.isArray(vals) ? vals.map(String) : [];
+                      const others = (config.topFilterFields || []).filter(
+                        (tf) => tf.level !== activeLevel
+                      );
+                      const nextTop = [
+                        ...others,
+                        ...arr.map((fieldId) => ({ level: activeLevel as 0 | 1, fieldId })),
+                      ];
+                      onChangeConfig({ ...config, topFilterFields: nextTop });
+                    }}
+                    optionList={currentTable.fields
+                      .filter((f) => !isLinkField(f))
+                      .map((f) => ({ value: f.id, label: f.name }))}
+                  />
                 </div>
               )}
 
